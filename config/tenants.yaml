@@ -1,0 +1,59 @@
+# Tenant catalogue for local development.
+#
+# API keys are stored as SHA-256 digests only. Generate a new tenant with:
+#   uv run python scripts/tenant_tool.py keygen acme
+#
+# Demo keys (development only — replace before any real deployment):
+#   acme_rxA2hAPsCJi2uO-X5cP1V2EJbk3QtXaRiam3fBF8Mjw
+#   globex_hJhFt3o4T7FL2fCOhtO1IF8zesliNQqu2VD5xBGiBP8
+#   tiny_2SMvexdAr70xbdBIY_WAjfcTZn8AltOUVnqCsWLygk8
+tenants:
+  - id: acme-corp
+    name: Acme Corporation
+    key_hash: ca119fe4e7510e44223a76922ec0e3016db399571d8f0846a544d4aac1ce34c0
+    allowed_models: ["gpt-4o*", "gpt-4.1*", "claude-3-5-sonnet*", "gemini-2.0-flash*"]
+    monthly_budget_usd: 250.0
+    rate_per_second: 20
+    burst: 40
+    pii_categories: ["email", "phone", "iban", "credit_card", "ssn", "secret"]
+    provider_preference: ["openai", "anthropic", "gemini"]
+    labels:
+      cost_center: "CC-1001"
+      department: "research"
+    credentials:
+      openai:
+        api_key_env: OPENAI_API_KEY
+      anthropic:
+        api_key_env: ANTHROPIC_API_KEY
+      gemini:
+        api_key_env: GEMINI_API_KEY
+
+  - id: globex-eu
+    name: Globex EU (GDPR strict)
+    key_hash: db5db94625636c77133a4a18bc2dfef579a4563960879c5a1d4c5d5becdf29b7
+    allowed_models: ["claude-*", "gpt-4.1-mini*", "gemini-1.5-*"]
+    monthly_budget_usd: 50.0
+    monthly_token_budget: 2000000
+    rate_per_second: 5
+    burst: 10
+    # Only EU-hosted providers; strict PII policy.
+    provider_preference: ["anthropic", "gemini"]
+    labels:
+      cost_center: "CC-2002"
+      region: "eu-central"
+    credentials:
+      anthropic:
+        api_key_env: ANTHROPIC_API_KEY
+      gemini:
+        api_key_env: GEMINI_API_KEY
+
+  - id: tiny-budget
+    name: Tiny Budget (402 demo)
+    key_hash: c7c2220c50ad398a3e24c64e93b8c1710720ff629f2213ba14afc412c222c217
+    allowed_models: ["gpt-4o-mini*"]
+    monthly_budget_usd: 0.01
+    rate_per_second: 2
+    burst: 3
+    credentials:
+      openai:
+        api_key_env: OPENAI_API_KEY

@@ -1,0 +1,68 @@
+name: llm-gateway
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: llm-gateway:local
+    ports:
+      - "8080:8080"
+    environment:
+      # --- core ---
+      GATEWAY_ENVIRONMENT: production
+      GATEWAY_LOG_LEVEL: INFO
+      GATEWAY_TENANTS_FILE: /app/config/tenants.yaml
+      # --- storage / rate limiting ---
+      GATEWAY_REDIS_URL: redis://redis:6379/0
+      GATEWAY_RATE_LIMIT_ENABLED: "true"
+      # --- governance ---
+      GATEWAY_PII_REDACTION_ENABLED: "true"
+      GATEWAY_PII_SALT: change-me-in-production
+      # --- resilience ---
+      GATEWAY_BREAKER_FAILURE_THRESHOLD: "5"
+      GATEWAY_BREAKER_RECOVERY_SECONDS: "30"
+      # --- upstream credentials (from .env, never committed) ---
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # --- admin surface ---
+      GATEWAY_ADMIN_API_KEY: ${GATEWAY_ADMIN_API_KEY:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
