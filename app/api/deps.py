@@ -44,12 +44,13 @@ def current_tenant(
     return tenant
 
 
-def require_admin(
-    request: Request,
-    settings: Settings = Depends(get_settings),
-) -> None:
-    """Guard the admin surface with a separate shared secret when configured."""
-    expected = settings.admin_api_key
+def require_admin(request: Request) -> None:
+    """Guard the admin surface with a separate shared secret when configured.
+
+    Reads the *application's* settings (``app.state.settings``) rather than the
+    global ones so injected/test configuration is always authoritative.
+    """
+    expected = request.app.state.settings.admin_api_key
     if not expected:
         return
     presented = request.headers.get("X-Admin-Key", "")

@@ -75,6 +75,47 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com"
     anthropic_version: str = "2023-06-01"
 
+    # --- Observability ----------------------------------------------------
+    metrics_enabled: bool = True
+    #: OTLP HTTP endpoint, e.g. http://otel-collector:4318/v1/traces
+    otel_endpoint: str | None = None
+    otel_service_name: str = "llm-gateway"
+    otel_sample_ratio: float = 1.0
+    otel_console_export: bool = False
+
+    # --- Semantic cache ---------------------------------------------------
+    cache_enabled: bool = True
+    cache_default_ttl_seconds: int = 300
+    cache_semantic_enabled: bool = True
+    cache_similarity_threshold: float = 0.92
+
+    # --- Guardrails -------------------------------------------------------
+    guardrails_enabled: bool = True
+    guardrails_default_profile: str = "balanced"
+
+    # --- Fine-grained concurrency ----------------------------------------
+    default_max_concurrent_requests: int = 64
+
+    # --- Secret management ------------------------------------------------
+    secrets_backend: str = "env"
+    vault_address: str | None = None
+    vault_token: str | None = None
+    vault_mount: str = "secret"
+    aws_region: str | None = None
+    secrets_ttl_seconds: int = 300
+    secrets_strict: bool = False
+
+    # --- SIEM audit export ------------------------------------------------
+    siem_sink: str = "none"
+    siem_url: str | None = None
+    siem_token: str | None = None
+    siem_splunk_hec: bool = False
+    siem_file_path: str | None = None
+    siem_s3_bucket: str | None = None
+    siem_s3_prefix: str = "llm-gateway/audit/"
+    siem_batch_size: int = 100
+    siem_flush_interval_seconds: float = 5.0
+
     # Optional shared secret for the admin/metrics surface.
     admin_api_key: str | None = None
 

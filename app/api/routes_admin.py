@@ -32,6 +32,71 @@ async def readyz(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/admin/metrics/summary", summary="Latency percentiles and error rates")
+async def metrics_summary(request: Request) -> dict[str, Any]:
+    """Latency percentiles per tenant plus subsystem health.
+
+    Prometheus remains the source of truth; this exists for dashboards and
+    on-call humans who need an instant answer without PromQL.
+    """
+    state = request.app.state
+    tracker = state.services.latency
+    return {
+        "latency_by_tenant": tracker.summary(),
+        "cache": {"enabled": state.cache is not None},
+        "siem": state.exporter.stats(),
+        "secrets": state.secrets.stats(),
+        "guardrails": {"enabled": state.settings.guardrails_enabled},
+        "tracing": {"enabled": bool(state.settings.otel_endpoint)},
+        "replicas": "stateless - all counters in Redis"
+        if state.backend.supports_scripting
+        else "single-process (in-memory)",
+    }
+
+
+@router.get("/admin/rbac/matrix", summary="Effective model access per tenant")
+async def rbac_matrix(request: Request) -> dict[str, Any]:
+    """Show which models each tenant may use, and why a model is denied."""
+    from app.security.rbac import ModelAccessController
+    from app.usage import MODEL_RATES
+
+    registry = request.app.state.tenants
+    matrix: dict[str, Any] = {}
+    for tenant in sorted(registry.tenants.values(), key=lambda t: t.id):
+        allowed: list[str] = []
+        denied: dict[str, str] = {}
+        for model in sorted(MODEL_RATES):
+            decision = ModelAccessController.evaluate(tenant, model)
+            if decision.allowed:
+                allowed.append(model)
+            else:
+                denied[model] = decision.rule
+        matrix[tenant.id] = {
+            "max_model_tier": tenant.max_model_tier,
+            "allowed": allowed,
+            "denied_count": len(denied),
+            "denied": denied,
+        }
+    return {"matrix": matrix}
+
+
+@router.get("/admin/cache/stats", summary="Cache configuration per tenant")
+async def cache_stats(request: Request) -> dict[str, Any]:
+    registry = request.app.state.tenants
+    return {
+        "enabled": request.app.state.cache is not None,
+        "tenants": {
+            tenant.id: {
+                "enabled": tenant.cache_enabled,
+                "ttl_seconds": tenant.cache_ttl_seconds,
+                "semantic": tenant.cache_semantic,
+                "similarity_threshold": tenant.cache_similarity_threshold,
+            }
+            for tenant in registry.tenants.values()
+        },
+    }
+
+
 @router.get("/v1/usage", summary="Current-period usage for the calling tenant")
 async def usage(
     request: Request,
@@ -54,7 +119,21 @@ async def usage(
             "requests_per_second": tenant.rate_per_second or state.settings.default_rate_per_second,
             "burst": tenant.burst or state.settings.default_burst,
         },
-        "inflight": state.rate_limiter.inflight(tenant.id),
+        "inflight": await state.concurrency.count(tenant.id),
+        "max_concurrent_requests": tenant.max_concurrent_requests
+        or state.settings.default_max_concurrent_requests,
+        "cache": {
+            "enabled": tenant.cache_enabled,
+            "ttl_seconds": tenant.cache_ttl_seconds,
+            "semantic": tenant.cache_semantic,
+        },
+        "guardrails": {
+            "profile": tenant.guardrails
+            if isinstance(tenant.guardrails, str)
+            else (tenant.guardrails or {}).get(
+                "profile", state.settings.guardrails_default_profile
+            ),
+        },
     }
 
 

@@ -24,6 +24,8 @@ class ErrorCode:
     UPSTREAM_ERROR = "upstream_error"
     UPSTREAM_TIMEOUT = "upstream_timeout"
     UPSTREAM_UNAVAILABLE = "upstream_unavailable"
+    GUARDRAIL_BLOCKED = "guardrail_blocked"
+    CONCURRENCY_LIMITED = "concurrency_limited"
     CIRCUIT_OPEN = "circuit_open"
     INTERNAL_ERROR = "internal_error"
 

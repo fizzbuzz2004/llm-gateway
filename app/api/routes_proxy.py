@@ -49,11 +49,24 @@ async def chat_completions(
     payload = await _read_json(request)
     stream = bool(payload.get("stream", False))
 
-    context = services.prepare(tenant, payload, stream=stream)
+    token = await services.acquire_slot(tenant)
+    try:
+        context = services.prepare(tenant, payload, stream=stream)
+    except Exception:
+        await services.release_slot(tenant, token)
+        raise
+    context.concurrency_token = token
     if stream:
         # Headers that defeat proxy buffering and disable client-side caching.
+        async def event_stream():
+            try:
+                async for chunk in services.stream(context, route="/v1/chat/completions"):
+                    yield chunk
+            finally:
+                await services.release_slot(tenant, token)
+
         return StreamingResponse(
-            services.stream(context, route="/v1/chat/completions"),
+            event_stream(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -62,7 +75,10 @@ async def chat_completions(
                 "X-Request-Id": request.state.request_id,
             },
         )
-    body = await services.complete(context, route="/v1/chat/completions")
+    try:
+        body = await services.complete(context, route="/v1/chat/completions")
+    finally:
+        await services.release_slot(tenant, token)
     return JSONResponse(
         body,
         headers={
@@ -87,28 +103,51 @@ async def messages_proxy(
     if "model" not in payload:
         raise bad_request("Request must include 'model'.")
     stream = bool(payload.get("stream", False))
-    context = services.prepare(tenant, payload, stream=stream)
+    token = await services.acquire_slot(tenant)
+    try:
+        context = services.prepare(tenant, payload, stream=stream)
+    except Exception:
+        await services.release_slot(tenant, token)
+        raise
+    context.concurrency_token = token
     if stream:
+
+        async def message_stream():
+            try:
+                async for chunk in services.stream(context, route="/v1/messages"):
+                    yield chunk
+            finally:
+                await services.release_slot(tenant, token)
+
         return StreamingResponse(
-            services.stream(context, route="/v1/messages"),
+            message_stream(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-    return JSONResponse(await services.complete(context, route="/v1/messages"))
+    try:
+        return JSONResponse(await services.complete(context, route="/v1/messages"))
+    finally:
+        await services.release_slot(tenant, token)
 
 
 @router.get("/v1/models", summary="List models the tenant may use")
 async def list_models(tenant: TenantConfig = Depends(current_tenant)) -> dict[str, Any]:
+    """Only models passing RBAC are listed, with tier and pricing metadata."""
+    from app.security.rbac import ModelAccessController
     from app.usage import MODEL_RATES
 
-    data = [
-        {
-            "id": name,
-            "object": "model",
-            "owned_by": rate.provider,
-            "pricing_per_1m": {"input": rate.input, "output": rate.output},
-        }
-        for name, rate in sorted(MODEL_RATES.items())
-        if tenant.model_allowed(name)
-    ]
+    data = []
+    for name, rate in sorted(MODEL_RATES.items()):
+        decision = ModelAccessController.evaluate(tenant, name)
+        if not decision.allowed:
+            continue
+        data.append(
+            {
+                "id": name,
+                "object": "model",
+                "owned_by": rate.provider,
+                "tier": decision.tier.name.lower() if decision.tier else None,
+                "pricing_per_1m": {"input": rate.input, "output": rate.output},
+            }
+        )
     return {"object": "list", "data": data}

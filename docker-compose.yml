@@ -1,5 +1,80 @@
 name: llm-gateway
 
+# Full local stack: gateway + Redis (distributed state) + optional OTel collector
+# profile. Every value can be overridden from a .env file (see .env.example).
+#
+#   docker compose up --build                 # gateway + redis
+#   docker compose --profile observability up # + OTel collector (debug output)
+#
+# The gateway itself is stateless: all budgets, rate limits, in-flight counters
+# and cache entries live in Redis, so `docker compose up --scale gateway=3`
+# works behind a load balancer.
+
+x-gateway-env: &gateway-env
+  # --- core ---
+  GATEWAY_ENVIRONMENT: ${GATEWAY_ENVIRONMENT:-production}
+  GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
+  GATEWAY_TENANTS_FILE: /app/config/tenants.yaml
+  GATEWAY_ADMIN_API_KEY: ${GATEWAY_ADMIN_API_KEY:-}
+
+  # --- storage / distributed state ---
+  GATEWAY_REDIS_URL: redis://redis:6379/0
+  GATEWAY_RATE_LIMIT_ENABLED: "true"
+  GATEWAY_DEFAULT_RATE_PER_SECOND: ${GATEWAY_DEFAULT_RATE_PER_SECOND:-10}
+  GATEWAY_DEFAULT_BURST: ${GATEWAY_DEFAULT_BURST:-60}
+  GATEWAY_DEFAULT_MAX_CONCURRENT_REQUESTS: ${GATEWAY_DEFAULT_MAX_CONCURRENT_REQUESTS:-64}
+
+  # --- governance ---
+  GATEWAY_PII_REDACTION_ENABLED: "true"
+  GATEWAY_PII_SALT: ${GATEWAY_PII_SALT:?set GATEWAY_PII_SALT in .env}
+  GATEWAY_PII_BLOCK_INSTEAD_OF_REDACT: ${GATEWAY_PII_BLOCK_INSTEAD_OF_REDACT:-false}
+  GATEWAY_GUARDRAILS_ENABLED: ${GATEWAY_GUARDRAILS_ENABLED:-true}
+  GATEWAY_GUARDRAILS_DEFAULT_PROFILE: ${GATEWAY_GUARDRAILS_DEFAULT_PROFILE:-balanced}
+
+  # --- semantic cache ---
+  GATEWAY_CACHE_ENABLED: ${GATEWAY_CACHE_ENABLED:-true}
+  GATEWAY_CACHE_DEFAULT_TTL_SECONDS: ${GATEWAY_CACHE_DEFAULT_TTL_SECONDS:-300}
+  GATEWAY_CACHE_SEMANTIC_ENABLED: ${GATEWAY_CACHE_SEMANTIC_ENABLED:-true}
+  GATEWAY_CACHE_SIMILARITY_THRESHOLD: ${GATEWAY_CACHE_SIMILARITY_THRESHOLD:-0.92}
+
+  # --- resilience ---
+  GATEWAY_BREAKER_FAILURE_THRESHOLD: ${GATEWAY_BREAKER_FAILURE_THRESHOLD:-5}
+  GATEWAY_BREAKER_RECOVERY_SECONDS: ${GATEWAY_BREAKER_RECOVERY_SECONDS:-30}
+  GATEWAY_REQUEST_TIMEOUT_SECONDS: ${GATEWAY_REQUEST_TIMEOUT_SECONDS:-60}
+  GATEWAY_MAX_RETRIES: ${GATEWAY_MAX_RETRIES:-1}
+
+  # --- observability ---
+  GATEWAY_METRICS_ENABLED: "true"
+  GATEWAY_OTEL_ENDPOINT: ${GATEWAY_OTEL_ENDPOINT:-}
+  GATEWAY_OTEL_SERVICE_NAME: ${GATEWAY_OTEL_SERVICE_NAME:-llm-gateway}
+  GATEWAY_OTEL_SAMPLE_RATIO: ${GATEWAY_OTEL_SAMPLE_RATIO:-1.0}
+
+  # --- secret management ---
+  GATEWAY_SECRETS_BACKEND: ${GATEWAY_SECRETS_BACKEND:-env}
+  GATEWAY_SECRETS_STRICT: ${GATEWAY_SECRETS_STRICT:-false}
+  GATEWAY_SECRETS_TTL_SECONDS: ${GATEWAY_SECRETS_TTL_SECONDS:-300}
+  GATEWAY_VAULT_ADDRESS: ${GATEWAY_VAULT_ADDRESS:-}
+  GATEWAY_VAULT_TOKEN: ${GATEWAY_VAULT_TOKEN:-}
+  GATEWAY_VAULT_MOUNT: ${GATEWAY_VAULT_MOUNT:-secret}
+  GATEWAY_AWS_REGION: ${GATEWAY_AWS_REGION:-eu-central-1}
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+
+  # --- SIEM audit export ---
+  GATEWAY_SIEM_SINK: ${GATEWAY_SIEM_SINK:-none}
+  GATEWAY_SIEM_URL: ${GATEWAY_SIEM_URL:-}
+  GATEWAY_SIEM_TOKEN: ${GATEWAY_SIEM_TOKEN:-}
+  GATEWAY_SIEM_SPLUNK_HEC: ${GATEWAY_SIEM_SPLUNK_HEC:-false}
+  GATEWAY_SIEM_FILE_PATH: ${GATEWAY_SIEM_FILE_PATH:-}
+  GATEWAY_SIEM_S3_BUCKET: ${GATEWAY_SIEM_S3_BUCKET:-}
+  GATEWAY_SIEM_BATCH_SIZE: ${GATEWAY_SIEM_BATCH_SIZE:-100}
+  GATEWAY_SIEM_FLUSH_INTERVAL_SECONDS: ${GATEWAY_SIEM_FLUSH_INTERVAL_SECONDS:-5}
+
+  # --- upstream provider credentials (resolved by tenants.yaml indirection) ---
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
 services:
   gateway:
     build:
@@ -7,27 +82,13 @@ services:
       dockerfile: Dockerfile
     image: llm-gateway:local
     ports:
-      - "8080:8080"
+      - "${GATEWAY_PORT:-8080}:8080"
     environment:
-      # --- core ---
-      GATEWAY_ENVIRONMENT: production
-      GATEWAY_LOG_LEVEL: INFO
-      GATEWAY_TENANTS_FILE: /app/config/tenants.yaml
-      # --- storage / rate limiting ---
-      GATEWAY_REDIS_URL: redis://redis:6379/0
-      GATEWAY_RATE_LIMIT_ENABLED: "true"
-      # --- governance ---
-      GATEWAY_PII_REDACTION_ENABLED: "true"
-      GATEWAY_PII_SALT: change-me-in-production
-      # --- resilience ---
-      GATEWAY_BREAKER_FAILURE_THRESHOLD: "5"
-      GATEWAY_BREAKER_RECOVERY_SECONDS: "30"
-      # --- upstream credentials (from .env, never committed) ---
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
-      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      # --- admin surface ---
-      GATEWAY_ADMIN_API_KEY: ${GATEWAY_ADMIN_API_KEY:-}
+      <<: *gateway-env
+      # Optional: point at a mock/self-hosted upstream for testing.
+      GATEWAY_OPENAI_BASE_URL: ${GATEWAY_OPENAI_BASE_URL:-https://api.openai.com}
+      GATEWAY_ANTHROPIC_BASE_URL: ${GATEWAY_ANTHROPIC_BASE_URL:-https://api.anthropic.com}
+      GATEWAY_GEMINI_BASE_URL: ${GATEWAY_GEMINI_BASE_URL:-https://generativelanguage.googleapis.com}
     depends_on:
       redis:
         condition: service_healthy
@@ -47,6 +108,10 @@ services:
       - /tmp
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
 
   redis:
     image: redis:7-alpine
@@ -65,4 +130,18 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional local tracing backend for development.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.115.1
+    profiles: ["observability"]
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./config/otel-collector.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4318:4318"   # OTLP HTTP
+      - "4317:4317"   # OTLP gRPC
     restart: unless-stopped

@@ -17,6 +17,7 @@ from app.tenants import hash_api_key
 ACME_KEY = "test-acme-key"
 GLOBEX_KEY = "test-globex-key"
 TINY_KEY = "test-tiny-key"
+JUNIOR_KEY = "test-junior-key"
 
 
 def _write_catalogue(path: Path) -> Path:
@@ -48,6 +49,20 @@ def _write_catalogue(path: Path) -> Path:
                 "credentials": {"anthropic": {"api_key": "sk-anthropic-test"}},
             },
             {
+                "id": "junior",
+                "name": "Junior Dev (RBAC restricted)",
+                "key_hash": hash_api_key(JUNIOR_KEY),
+                "allowed_models": ["*"],
+                "max_model_tier": "cheap",
+                "denied_models": ["claude-opus-*"],
+                "monthly_budget_usd": 10.0,
+                "guardrails": "strict",
+                "credentials": {
+                    "openai": {"api_key": "sk-openai-test"},
+                    "anthropic": {"api_key": "sk-anthropic-test"},
+                },
+            },
+            {
                 "id": "tiny",
                 "name": "Tiny Budget",
                 "key_hash": hash_api_key(TINY_KEY),
@@ -64,7 +79,10 @@ def _write_catalogue(path: Path) -> Path:
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     catalogue = _write_catalogue(tmp_path / "tenants.json")
+    # ``_env_file=None`` isolates tests from a developer's local .env so results
+    # do not depend on ambient configuration.
     return Settings(
+        _env_file=None,  # type: ignore[call-arg]
         tenants_file=catalogue,
         redis_url=None,
         environment="test",
@@ -74,6 +92,13 @@ def settings(tmp_path: Path) -> Settings:
         breaker_failure_threshold=2,
         breaker_recovery_seconds=0.2,
         max_retries=0,
+        cache_enabled=True,
+        guardrails_enabled=True,
+        guardrails_default_profile="balanced",
+        siem_sink="none",
+        metrics_enabled=True,
+        default_max_concurrent_requests=64,
+        admin_api_key=None,
     )
 
 

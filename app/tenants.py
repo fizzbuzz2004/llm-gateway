@@ -50,9 +50,34 @@ class TenantConfig(BaseModel):
         default_factory=lambda: ["openai", "anthropic", "gemini"]
     )
 
+    # Fine-grained access control (RBAC) -----------------------------------
+    # Hard deny list; glob patterns supported. Always wins over allow rules.
+    denied_models: list[str] = Field(default_factory=list)
+    # Highest tier this tenant may use: cheap | standard | premium | reasoning.
+    max_model_tier: str | None = None
+    # Optional positive tier enablement, e.g. ["cheap", "standard"].
+    allowed_tiers: list[str] = Field(default_factory=list)
+    # Optional per-provider restriction, e.g. ["anthropic"].
+    allowed_providers: list[str] = Field(default_factory=list)
+
     # Rate limiting --------------------------------------------------------
     rate_per_second: float | None = None
     burst: int | None = None
+    # Cluster-wide in-flight ceiling (distributed when Redis is configured).
+    max_concurrent_requests: int | None = None
+
+    # Semantic caching -----------------------------------------------------
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 300
+    cache_semantic: bool = True
+    cache_similarity_threshold: float = 0.92
+
+    # Guardrails: profile name ("off"/"monitor"/"balanced"/"strict") or a mapping.
+    guardrails: dict[str, Any] | str | None = None
+
+    # Audit enrichment -----------------------------------------------------
+    # Extra labels merged into every exported audit record for this tenant.
+    audit_labels: dict[str, str] = Field(default_factory=dict)
 
     # Upstream credentials -------------------------------------------------
     # provider -> credential. Supports ``api_key`` or ``api_key_env`` indirection.
@@ -76,12 +101,56 @@ class TenantConfig(BaseModel):
             raise ValueError(f"unknown providers in preference: {sorted(unknown)}")
         return value
 
+    @field_validator("max_model_tier")
+    @classmethod
+    def _validate_tier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        allowed = {"cheap", "standard", "premium", "reasoning"}
+        lowered = value.strip().lower()
+        if lowered not in allowed:
+            raise ValueError(f"max_model_tier must be one of {sorted(allowed)}")
+        return lowered
+
+    @field_validator("allowed_tiers")
+    @classmethod
+    def _validate_allowed_tiers(cls, value: list[str]) -> list[str]:
+        allowed = {"cheap", "standard", "premium", "reasoning"}
+        unknown = {t.lower() for t in value} - allowed
+        if unknown:
+            raise ValueError(f"unknown tiers: {sorted(unknown)}")
+        return [t.lower() for t in value]
+
+    @field_validator("cache_similarity_threshold")
+    @classmethod
+    def _validate_threshold(cls, value: float) -> float:
+        if not 0.0 < value <= 1.0:
+            raise ValueError("cache_similarity_threshold must be within (0, 1]")
+        return value
+
     def model_allowed(self, model: str) -> bool:
         """Return True when the model matches any configured glob pattern."""
         return any(fnmatch.fnmatchcase(model, pattern) for pattern in self.allowed_models)
 
+    def is_denied(self, model: str) -> bool:
+        """Return True when the model matches a hard-deny glob."""
+        return any(fnmatch.fnmatchcase(model, pattern) for pattern in self.denied_models)
+
+    def credential_ref(self, provider: str) -> dict[str, Any] | None:
+        """Return the raw credential descriptor for async resolution.
+
+        Returns ``None`` when the tenant has no credential configured for the
+        provider. Resolution to a secret value happens in :class:`SecretManager`.
+        """
+        entry = self.credentials.get(provider)
+        return dict(entry) if entry else None
+
     def credential_for(self, provider: str) -> str | None:
-        """Resolve the upstream credential, expanding ``api_key_env`` if set."""
+        """Synchronously resolve a literal or env-var credential.
+
+        Kept for backwards compatibility and used as the fallback when the async
+        secret manager is unavailable (tests, simple deployments).
+        """
         import os
 
         entry = self.credentials.get(provider) or {}

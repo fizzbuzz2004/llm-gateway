@@ -96,6 +96,20 @@ class StorageBackend(ABC):
         self, key: str, capacity: int, rate_per_second: float, cost: int = 1
     ) -> tuple[bool, int, int]: ...
 
+    #: True when the backend can run atomic server-side scripts and sorted sets.
+    #: Callers use this to pick a cluster-safe path (Redis) or a local emulation.
+    supports_scripting: bool = False
+
+    async def eval_script(
+        self, script: str, keys: list[str], args: list[float | int | str]
+    ) -> list[int | float | str]:
+        """Execute an atomic Lua script (Redis only)."""
+        raise NotImplementedError
+
+    async def zrem(self, key: str, member: str) -> None:
+        """Remove a member from a sorted set (Redis only)."""
+        raise NotImplementedError
+
     @abstractmethod
     async def ping(self) -> bool: ...
 
@@ -226,6 +240,16 @@ class RedisBackend(StorageBackend):
             args=[now_ms, capacity, rate_per_second, cost, 120_000],
         )
         return bool(int(result[0])), int(result[1]), int(result[2])
+
+    supports_scripting = True
+
+    async def eval_script(
+        self, script: str, keys: list[str], args: list[float | int | str]
+    ) -> list[int | float | str]:
+        return await self._redis.eval(script, len(keys), *[self._k(k) for k in keys], *args)
+
+    async def zrem(self, key: str, member: str) -> None:
+        await self._redis.zrem(self._k(key), member)
 
     async def ping(self) -> bool:
         try:

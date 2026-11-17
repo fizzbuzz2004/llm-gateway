@@ -56,8 +56,11 @@ class ProviderRegistry:
         if "/" in model:
             prefix, _, rest = model.partition("/")
             if prefix in self._adapters:
-                credential = tenant.credential_for(prefix)
-                return [ProviderRoute(prefix, rest, credential)] if credential else []
+                # Credential resolution (possibly async, e.g. Vault) happens in
+                # the service layer; here we only need to know one is configured.
+                if tenant.credential_ref(prefix) is None:
+                    return []
+                return [ProviderRoute(prefix, rest, "")]
 
         primary = infer_provider(model)
         order = [primary] + [
@@ -69,7 +72,8 @@ class ProviderRegistry:
             if provider in seen or provider not in self._adapters:
                 continue
             seen.add(provider)
-            credential = tenant.credential_for(provider)
-            if credential:
-                routes.append(ProviderRoute(provider, model, credential))
+            # Include the provider when any credential source is configured;
+            # the gateway resolves the actual secret (env/vault/aws) per request.
+            if tenant.credential_ref(provider) is not None:
+                routes.append(ProviderRoute(provider, model, ""))
         return routes
