@@ -1,0 +1,74 @@
+name: llm-gateway-rust
+
+# Local stack for the Rust implementation: gateway + Redis (shared state).
+# The Python stack keeps its own docker-compose.yml at the repository root.
+#
+#   cd rust && docker compose up --build
+
+x-gateway-env: &gateway-env
+  GATEWAY_ENVIRONMENT: ${GATEWAY_ENVIRONMENT:-production}
+  GATEWAY_LOG_LEVEL: ${GATEWAY_LOG_LEVEL:-INFO}
+  GATEWAY_TENANTS_FILE: /app/config/tenants.yaml
+  GATEWAY_ADMIN_API_KEY: ${GATEWAY_ADMIN_API_KEY:-}
+
+  GATEWAY_REDIS_URL: redis://redis:6379/0
+  GATEWAY_RATE_LIMIT_ENABLED: "true"
+  GATEWAY_DEFAULT_MAX_CONCURRENT_REQUESTS: ${GATEWAY_DEFAULT_MAX_CONCURRENT_REQUESTS:-64}
+
+  GATEWAY_PII_SALT: ${GATEWAY_PII_SALT:?set GATEWAY_PII_SALT in .env}
+  GATEWAY_GUARDRAILS_ENABLED: ${GATEWAY_GUARDRAILS_ENABLED:-true}
+  GATEWAY_CACHE_ENABLED: ${GATEWAY_CACHE_ENABLED:-true}
+
+  GATEWAY_BREAKER_FAILURE_THRESHOLD: ${GATEWAY_BREAKER_FAILURE_THRESHOLD:-5}
+  GATEWAY_BREAKER_RECOVERY_SECONDS: ${GATEWAY_BREAKER_RECOVERY_SECONDS:-30}
+  GATEWAY_REQUEST_TIMEOUT_SECONDS: ${GATEWAY_REQUEST_TIMEOUT_SECONDS:-60}
+  GATEWAY_MAX_RETRIES: ${GATEWAY_MAX_RETRIES:-1}
+
+  GATEWAY_METRICS_ENABLED: "true"
+  GATEWAY_SECRETS_BACKEND: ${GATEWAY_SECRETS_BACKEND:-env}
+  GATEWAY_SIEM_SINK: ${GATEWAY_SIEM_SINK:-none}
+
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: llm-gateway-rust:local
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment: *gateway-env
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true

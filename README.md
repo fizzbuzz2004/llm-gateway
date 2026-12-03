@@ -380,6 +380,37 @@ do not depend on ambient configuration. Redis is optional locally.
 - **No payloads in telemetry.** Metrics are labelled by tenant/model only; spans
   and audit records exclude prompt and completion text.
 
+## Rust implementation (`rust/`)
+
+A full, idiomatic Rust port of the gateway lives in [`rust/`](rust/) — same pipeline,
+same endpoints, same error codes, same telemetry. It is a single statically-typed
+binary instead of a Python service, and it is the recommended runtime for
+latency-sensitive deployments.
+
+```bash
+cd rust
+cargo test                                   # 256 tests: unit + 5 integration suites
+cargo clippy --all-targets -- -D warnings    # zero warnings
+cargo build --release                        # target/release/llm-gateway
+```
+
+Run it with the same environment variables as the Python service:
+
+```bash
+GATEWAY_PII_SALT=dev-salt GATEWAY_TENANTS_FILE=../config/tenants.yaml \
+  ./target/release/llm-gateway            # listens on 0.0.0.0:8080
+```
+
+| Item | Notes |
+| --- | --- |
+| Entry points | `llm-gateway` (server), `tenant-tool` (`keygen [prefix]`, `hash <raw_key>`) |
+| Config | Identical `GATEWAY_*` variables and `tenants.yaml` schema |
+| Test suites | `test_auth`, `test_pii`, `test_proxy`, `test_v2_security_cache`, `test_v2_observability` |
+| Container | `rust/Dockerfile` — multi-stage, runs as UID 10001; `rust/docker-compose.yml` adds Redis |
+
+The Python service remains the reference implementation; both are kept behaviourally
+in sync, and the Rust crate carries its own `Cargo.lock` for reproducible builds.
+
 ## Production checklist
 
 - [ ] Replace every demo tenant key (`scripts/tenant_tool.py keygen`).
