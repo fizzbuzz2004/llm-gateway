@@ -240,18 +240,85 @@ impl ExportSink for FileExporter {
     async fn close(&self) {}
 }
 
-/// Write NDJSON batch objects to S3 — configuration is validated here, while
-/// the upload itself requires an S3 client the application provides.
+/// Write NDJSON batch objects to S3 with SigV4 signing.
+///
+/// Deliberately dependency-light: one `PUT` per batch, signed with the same
+/// `hmac`/`sha2` pair the PII pseudonymiser already uses, so no AWS SDK is
+/// pulled in. Credentials come from the standard environment variables, and
+/// `AWS_ENDPOINT_URL` (or `S3_ENDPOINT_URL`) points the same code at MinIO or
+/// LocalStack.
 pub struct S3Exporter {
     bucket: String,
     prefix: String,
+    region: String,
+    endpoint: String,
+    access_key: String,
+    secret_key: String,
+    session_token: Option<String>,
+    client: reqwest::Client,
 }
 
 impl S3Exporter {
-    pub fn new(bucket: impl Into<String>, prefix: &str) -> Self {
+    /// Build an exporter from the ambient AWS environment.
+    pub fn from_env(bucket: impl Into<String>, prefix: &str) -> Result<Self, String> {
+        let access_key = std::env::var("AWS_ACCESS_KEY_ID")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or("s3 exporter requires AWS_ACCESS_KEY_ID")?;
+        let secret_key = std::env::var("AWS_SECRET_ACCESS_KEY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or("s3 exporter requires AWS_SECRET_ACCESS_KEY")?;
+        let region = std::env::var("AWS_REGION")
+            .ok()
+            .or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "eu-central-1".into());
+        let endpoint = std::env::var("AWS_ENDPOINT_URL")
+            .ok()
+            .or_else(|| std::env::var("S3_ENDPOINT_URL").ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        Ok(Self {
+            bucket: bucket.into(),
+            prefix: format!("{}/", prefix.trim_end_matches('/')),
+            region,
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            access_key,
+            secret_key,
+            session_token: std::env::var("AWS_SESSION_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty()),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Explicit constructor, mainly for tests and custom deployments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bucket: impl Into<String>,
+        prefix: &str,
+        region: impl Into<String>,
+        endpoint: impl Into<String>,
+        access_key: impl Into<String>,
+        secret_key: impl Into<String>,
+        session_token: Option<String>,
+    ) -> Self {
         Self {
             bucket: bucket.into(),
             prefix: format!("{}/", prefix.trim_end_matches('/')),
+            region: region.into(),
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            access_key: access_key.into(),
+            secret_key: secret_key.into(),
+            session_token,
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -264,6 +331,167 @@ impl S3Exporter {
             now.timestamp_subsec_millis()
         )
     }
+
+    /// Path-style URL; also what MinIO and LocalStack expect.
+    fn url(&self, key: &str) -> String {
+        format!("{}/{}/{}", self.endpoint, self.bucket, key)
+    }
+}
+
+/// Percent-encode one S3 path segment for the canonical request.
+fn uri_encode(value: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            || (!encode_slash && byte == b'/');
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hmac_sha256(key: &[u8], message: &str) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(message.as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex(&Sha256::digest(data))
+}
+
+/// SigV4 signing inputs shared by the request builder and the unit tests.
+struct SigningRequest<'a> {
+    method: &'a str,
+    url: &'a str,
+    region: &'a str,
+    access_key: &'a str,
+    secret_key: &'a str,
+    session_token: Option<&'a str>,
+    payload: &'a [u8],
+    /// Extra headers to sign and send, e.g. content-type and SSE.
+    headers: &'a [(&'a str, &'a str)],
+    now: chrono::DateTime<chrono::Utc>,
+}
+
+/// Compute the `Authorization` header (and `x-amz-date`) for one request.
+fn sigv4_headers(request: &SigningRequest<'_>) -> Vec<(String, String)> {
+    let amz_date = request.now.format("%Y%m%dT%H%M%SZ").to_string();
+    let date = request.now.format("%Y%m%d").to_string();
+
+    // Canonical URI/query come from the already-encoded URL.
+    let without_scheme = request
+        .url
+        .split_once("://")
+        .map_or(request.url, |(_, rest)| rest);
+    let path_and_query = without_scheme
+        .find('/')
+        .map_or("/", |i| &without_scheme[i..]);
+    let (raw_path, raw_query) = path_and_query
+        .split_once('?')
+        .map_or((path_and_query, ""), |(p, q)| (p, q));
+    let canonical_uri = raw_path
+        .split('/')
+        .map(|segment| uri_encode(segment, false))
+        .collect::<Vec<_>>()
+        .join("/");
+    let canonical_uri = if canonical_uri.is_empty() {
+        "/".to_string()
+    } else {
+        canonical_uri
+    };
+    let canonical_query = raw_query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let payload_hash = sha256_hex(request.payload);
+    let mut signed: Vec<(String, String)> = vec![
+        ("host".into(), host_of(request.url)),
+        ("x-amz-content-sha256".into(), payload_hash.clone()),
+        ("x-amz-date".into(), amz_date.clone()),
+    ];
+    for (name, value) in request.headers {
+        signed.push((name.to_ascii_lowercase(), (*value).to_string()));
+    }
+    if let Some(token) = request.session_token {
+        signed.push(("x-amz-security-token".into(), token.to_string()));
+    }
+    signed.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let canonical_headers: String = signed
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                "{name}:{}
+",
+                value.trim()
+            )
+        })
+        .collect();
+    let signed_headers = signed
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+
+    let canonical_request = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        request.method,
+        canonical_uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers,
+        payload_hash
+    );
+    let scope = format!("{date}/{}/s3/aws4_request", request.region);
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let key = format!("AWS4{}", request.secret_key);
+    let date_key = hmac_sha256(key.as_bytes(), &date);
+    let region_key = hmac_sha256(&date_key, request.region);
+    let service_key = hmac_sha256(&region_key, "s3");
+    let signing_key = hmac_sha256(&service_key, "aws4_request");
+    let signature = hex(&hmac_sha256(&signing_key, &string_to_sign));
+
+    let mut out: Vec<(String, String)> = signed
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("x-amz-"))
+        .collect();
+    out.push((
+        "authorization".into(),
+        format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            request.access_key
+        ),
+    ));
+    out
+}
+
+fn host_of(url: &str) -> String {
+    url.split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 #[async_trait::async_trait]
@@ -273,18 +501,40 @@ impl ExportSink for S3Exporter {
     }
 
     async fn send(&self, records: &[serde_json::Value]) -> Result<(), String> {
-        // Object key construction is deterministic and testable; the upload is
-        // intentionally delegated so no AWS SDK is required at build time.
         let key = self.object_key(chrono::Utc::now());
-        let _body = records
+        let body = records
             .iter()
-            .map(|r| r.to_string())
+            .map(|record| record.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        Err(format!(
-            "s3 exporter requires an injected client (bucket {} key {})",
-            self.bucket, key
-        ))
+        let url = self.url(&key);
+        let headers = [
+            ("content-type", "application/x-ndjson"),
+            ("x-amz-server-side-encryption", "AES256"),
+        ];
+        let signing = SigningRequest {
+            method: "PUT",
+            url: &url,
+            region: &self.region,
+            access_key: &self.access_key,
+            secret_key: &self.secret_key,
+            session_token: self.session_token.as_deref(),
+            payload: body.as_bytes(),
+            headers: &headers,
+            now: chrono::Utc::now(),
+        };
+        let mut request = self.client.put(&url).body(body.clone());
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        for (name, value) in sigv4_headers(&signing) {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("s3 put {}", response.status().as_u16()));
+        }
+        Ok(())
     }
 
     async fn close(&self) {}
@@ -465,9 +715,19 @@ pub fn build_exporter(config: ExporterConfig<'_>, metrics: Option<Arc<Metrics>>)
             .file_path
             .filter(|p| !p.is_empty())
             .map(|path| Arc::new(FileExporter::new(path)) as Arc<dyn ExportSink>),
-        Sink::S3 => config.s3_bucket.filter(|b| !b.is_empty()).map(|bucket| {
-            Arc::new(S3Exporter::new(bucket, config.s3_prefix)) as Arc<dyn ExportSink>
-        }),
+        // Misconfiguration is logged and treated as "no sink" rather than
+        // silently dropping or failing every batch at request time.
+        Sink::S3 => {
+            config.s3_bucket.filter(|b| !b.is_empty()).and_then(
+                |bucket| match S3Exporter::from_env(bucket, config.s3_prefix) {
+                    Ok(exporter) => Some(Arc::new(exporter) as Arc<dyn ExportSink>),
+                    Err(error) => {
+                        tracing::warn!(event = "siem_s3_disabled", error = %error);
+                        None
+                    }
+                },
+            )
+        }
         Sink::None => None,
     };
     AuditExporter::new(
@@ -553,9 +813,21 @@ mod tests {
         assert_eq!(Sink::parse("none"), Sink::None);
     }
 
+    fn s3() -> S3Exporter {
+        S3Exporter::new(
+            "audit-bucket",
+            "llm-gateway/audit",
+            "eu-central-1",
+            "https://s3.eu-central-1.amazonaws.com",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+        )
+    }
+
     #[test]
     fn s3_keys_are_partitioned_by_date() {
-        let exporter = S3Exporter::new("bucket", "llm-gateway/audit");
+        let exporter = s3();
         let now = chrono::DateTime::parse_from_rfc3339("2026-03-04T05:06:07.089Z")
             .unwrap()
             .with_timezone(&chrono::Utc);
@@ -564,6 +836,192 @@ mod tests {
             key,
             "llm-gateway/audit/2026/03/04/audit-20260304T050607-089.ndjson"
         );
+    }
+
+    /// AWS's own published SigV4 test vector (GET Object, us-east-1).
+    /// If this signature matches, the canonicalisation is correct.
+    #[test]
+    fn sigv4_matches_aws_published_test_vector() {
+        let url = "https://examplebucket.s3.amazonaws.com/test.txt";
+        let headers = [("range", "bytes=0-9")];
+        let signing = SigningRequest {
+            method: "GET",
+            url,
+            region: "us-east-1",
+            access_key: "AKIAIOSFODNN7EXAMPLE",
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            session_token: None,
+            payload: b"",
+            headers: &headers,
+            now: chrono::DateTime::parse_from_rfc3339("2013-05-24T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        };
+        let out = sigv4_headers(&signing);
+        let authorization = out
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.clone())
+            .expect("authorization header");
+        assert_eq!(
+            authorization,
+            concat!(
+                "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, ",
+                "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, ",
+                "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            )
+        );
+        // The date header must match the timestamp that was signed.
+        assert!(out
+            .iter()
+            .any(|(name, value)| name == "x-amz-date" && value == "20130524T000000Z"));
+    }
+
+    #[test]
+    fn sigv4_session_token_is_signed_and_sent() {
+        let signing = SigningRequest {
+            method: "PUT",
+            url: "https://audit-bucket.s3.eu-central-1.amazonaws.com/a/b.ndjson",
+            region: "eu-central-1",
+            access_key: "AKIA",
+            secret_key: "secret",
+            session_token: Some("session-token"),
+            payload: b"{}",
+            headers: &[],
+            now: chrono::Utc::now(),
+        };
+        let out = sigv4_headers(&signing);
+        assert!(out
+            .iter()
+            .any(|(name, value)| name == "x-amz-security-token" && value == "session-token"));
+        let authorization = &out
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .unwrap()
+            .1;
+        assert!(authorization.contains("x-amz-security-token"));
+    }
+
+    /// Exercise the real `PUT` against a local S3 stand-in: verify the path,
+    /// the SigV4 header, SSE-S3, content type and NDJSON body on the wire.
+    #[tokio::test]
+    async fn s3_upload_puts_ndjson_with_sigv4_and_sse() {
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct Captured {
+            path: String,
+            headers: Vec<(String, String)>,
+            body: String,
+        }
+
+        let captured = Arc::new(StdMutex::new(Captured::default()));
+        let sink = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/{bucket}/{*key}",
+            axum::routing::put(
+                move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: String| {
+                    let sink = Arc::clone(&sink);
+                    async move {
+                        let mut slot = sink.lock().unwrap();
+                        slot.path = uri.path().to_string();
+                        slot.headers = headers
+                            .iter()
+                            .map(|(name, value)| {
+                                (
+                                    name.as_str().to_string(),
+                                    value.to_str().unwrap_or_default().to_string(),
+                                )
+                            })
+                            .collect();
+                        slot.body = body;
+                        axum::http::StatusCode::OK
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let exporter = S3Exporter::new(
+            "audit-bucket",
+            "llm-gateway/audit",
+            "eu-central-1",
+            format!("http://{address}"),
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+        );
+        let records = vec![
+            serde_json::json!({"id": 1, "action": "request"}),
+            serde_json::json!({"id": 2, "action": "request"}),
+        ];
+        exporter.send(&records).await.expect("upload succeeds");
+
+        let captured = captured.lock().unwrap();
+        assert!(
+            captured
+                .path
+                .starts_with("/audit-bucket/llm-gateway/audit/"),
+            "unexpected path: {}",
+            captured.path
+        );
+        assert!(captured.path.ends_with(".ndjson"));
+        let header = |name: &str| {
+            captured
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            header("content-type").as_deref(),
+            Some("application/x-ndjson")
+        );
+        assert_eq!(
+            header("x-amz-server-side-encryption").as_deref(),
+            Some("AES256")
+        );
+        let authorization = header("authorization").expect("signed request");
+        assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"));
+        assert!(authorization.contains("/eu-central-1/s3/aws4_request"));
+        assert!(authorization.contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-server-side-encryption"));
+        assert_eq!(
+            captured.body.trim_end(),
+            "{\"id\":1,\"action\":\"request\"}\n{\"id\":2,\"action\":\"request\"}"
+        );
+        // Exactly one PUT, to one object.
+        assert_eq!(captured.body.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn s3_upload_surfaces_failed_status() {
+        let app = axum::Router::new().route(
+            "/{bucket}/{*key}",
+            axum::routing::put(|| async { axum::http::StatusCode::FORBIDDEN }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let exporter = S3Exporter::new(
+            "b",
+            "p",
+            "eu-central-1",
+            format!("http://{address}"),
+            "key",
+            "secret",
+            None,
+        );
+        let error = exporter
+            .send(&[serde_json::json!({"id": 1})])
+            .await
+            .expect_err("403 must fail the batch");
+        assert!(error.contains("403"), "unexpected error: {error}");
     }
 
     #[tokio::test]

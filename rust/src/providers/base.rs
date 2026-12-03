@@ -201,8 +201,17 @@ pub fn normalise_usage(raw: Option<&Value>) -> Usage {
             .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
             .unwrap_or(0.0) as i64
     };
-    let prompt = first_nonzero(&[number("prompt_tokens"), number("input_tokens")]);
-    let completion = first_nonzero(&[number("completion_tokens"), number("output_tokens")]);
+    // OpenAI/Anthropic use snake_case; Gemini's `usageMetadata` uses camelCase.
+    let prompt = first_nonzero(&[
+        number("prompt_tokens"),
+        number("input_tokens"),
+        number("promptTokenCount"),
+    ]);
+    let completion = first_nonzero(&[
+        number("completion_tokens"),
+        number("output_tokens"),
+        number("candidatesTokenCount"),
+    ]);
     let mut cached = 0i64;
     for key in ["prompt_tokens_details", "input_tokens_details"] {
         if let Some(Value::Object(details)) = raw.get(key) {
@@ -213,7 +222,10 @@ pub fn normalise_usage(raw: Option<&Value>) -> Usage {
         }
     }
     if cached == 0 {
-        cached = number("cache_read_input_tokens");
+        cached = first_nonzero(&[
+            number("cache_read_input_tokens"),
+            number("cachedContentTokenCount"),
+        ]);
     }
     Usage {
         prompt_tokens: prompt,
@@ -260,6 +272,14 @@ mod tests {
         assert_eq!(anthropic.prompt_tokens, 10);
         assert_eq!(anthropic.completion_tokens, 5);
         assert_eq!(anthropic.cached_tokens, 8);
+        let gemini = normalise_usage(Some(&json!({
+            "promptTokenCount": 11,
+            "candidatesTokenCount": 6,
+            "cachedContentTokenCount": 4
+        })));
+        assert_eq!(gemini.prompt_tokens, 11);
+        assert_eq!(gemini.completion_tokens, 6);
+        assert_eq!(gemini.cached_tokens, 4);
         let openai = normalise_usage(Some(&json!({
             "prompt_tokens": 20,
             "prompt_tokens_details": {"cached_tokens": 12}

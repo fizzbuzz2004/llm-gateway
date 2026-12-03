@@ -105,6 +105,17 @@ impl Client {
             .await
     }
 
+    /// Build (but do not send) a JSON POST, for tests that poll the body.
+    pub fn request_builder(&self, path: &str, body: &Value, headers: HeaderMap) -> Request<Body> {
+        let bytes = serde_json::to_vec(body).expect("serialise body");
+        let mut map = headers;
+        map.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        self.request("POST", path, map, Some(bytes))
+    }
+
     fn request(
         &self,
         method: &str,

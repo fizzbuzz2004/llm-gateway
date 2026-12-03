@@ -98,7 +98,10 @@ async def test_gemini_translation(client: AsyncClient, upstream) -> None:
     payload = {"model": "gemini-2.0-flash", "messages": [{"role": "user", "content": "Hi"}]}
     response = await client.post("/v1/chat/completions", json=payload, headers=auth_headers())
     assert response.status_code == 200
-    assert response.json()["choices"][0]["message"]["content"] == "Hello from Gemini"
+    body = response.json()
+    assert body["choices"][0]["message"]["content"] == "Hello from Gemini"
+    # Gemini's camelCase usageMetadata counters are normalised, not dropped.
+    assert body["usage"] == {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
 
 
 @pytest.mark.asyncio

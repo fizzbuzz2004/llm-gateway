@@ -329,6 +329,49 @@ impl Drop for SlotGuard {
     }
 }
 
+/// Bridges the gateway's string stream into an HTTP body, holding the
+/// concurrency slot for exactly as long as the response is being written.
+///
+/// The guard is dropped with the body, which covers both a completed stream and
+/// a client that disconnects mid-flight — the slot is never leaked.
+struct StreamBody {
+    guard: Option<SlotGuard>,
+    frames: crate::gateway::FrameStream,
+}
+
+impl StreamBody {
+    fn new(guard: SlotGuard, frames: crate::gateway::FrameStream) -> Self {
+        Self {
+            guard: Some(guard),
+            frames,
+        }
+    }
+}
+
+impl futures_util::Stream for StreamBody {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        // One poll = one complete frame, so `event:`/`data:` pairs are never
+        // split across chunks. `frames` is already pinned in the boxed stream.
+        let frames = &mut self.frames;
+        match std::pin::Pin::new(frames).poll_next(cx) {
+            std::task::Poll::Ready(Some(frame)) => {
+                std::task::Poll::Ready(Some(Ok(bytes::Bytes::from(frame.into_bytes()))))
+            }
+            std::task::Poll::Ready(None) => {
+                // Completed: release the slot now, before the body is dropped.
+                self.guard.take();
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
 fn header_string(pairs: &[(&str, String)]) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in pairs {
@@ -408,14 +451,9 @@ async fn proxy(
             .prepare(&tenant, &payload, stream, &context.request_id)?;
 
     if stream {
-        let frames = state.services.stream(&mut proxy_context, route).await?;
-        drop(guard);
-        let mut body = String::new();
-        for frame in frames {
-            if let Value::String(text) = frame {
-                body.push_str(&text);
-            }
-        }
+        // Start the stream before returning: config/auth errors still produce a
+        // real HTTP status, and every later frame is flushed as it is produced.
+        let frames = state.services.stream(proxy_context, route).await?;
         let headers = if anthropic {
             header_string(&[
                 ("Content-Type", "text/event-stream".into()),
@@ -431,7 +469,8 @@ async fn proxy(
                 ("X-Request-Id", context.request_id.clone()),
             ])
         };
-        let mut response = Response::new(Body::from(body));
+        let body = Body::from_stream(StreamBody::new(guard, frames));
+        let mut response = Response::new(body);
         *response.status_mut() = StatusCode::OK;
         *response.headers_mut() = headers;
         return Ok(response);

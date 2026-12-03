@@ -34,11 +34,19 @@ pub struct Control {
     pub fail_provider: Option<String>,
 }
 
+/// A scripted stream: fixed frames, then a wait for the test to release it.
+#[derive(Clone)]
+pub struct GatedStream {
+    pub frames: Vec<String>,
+    pub release: Arc<tokio::sync::Notify>,
+}
+
 #[derive(Clone)]
 struct MockState {
     control: Arc<Mutex<Control>>,
     requests: Arc<Mutex<Vec<Recorded>>>,
     usage: Arc<Mutex<Value>>,
+    gated: Arc<Mutex<Option<GatedStream>>>,
 }
 
 /// A live mock upstream; shut down when dropped.
@@ -47,6 +55,7 @@ pub struct MockUpstream {
     control: Arc<Mutex<Control>>,
     requests: Arc<Mutex<Vec<Recorded>>>,
     usage: Arc<Mutex<Value>>,
+    gated: Arc<Mutex<Option<GatedStream>>>,
     shutdown: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
@@ -57,10 +66,12 @@ impl MockUpstream {
         let usage = Arc::new(Mutex::new(
             json!({"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}),
         ));
+        let gated: Arc<Mutex<Option<GatedStream>>> = Arc::new(Mutex::new(None));
         let state = MockState {
             control: Arc::clone(&control),
             requests: Arc::clone(&requests),
             usage: Arc::clone(&usage),
+            gated: Arc::clone(&gated),
         };
         // All providers share one base URL, so the real adapter paths are
         // mounted directly: OpenAI /v1/chat/completions, Anthropic /v1/messages,
@@ -87,7 +98,28 @@ impl MockUpstream {
             control,
             requests,
             usage,
+            gated,
             shutdown: Arc::new(Mutex::new(Some(tx))),
+        }
+    }
+
+    /// Stream `frames`, then block until [`release_stream`] is called.
+    ///
+    /// Lets a test prove the gateway forwards bytes before the upstream is
+    /// finished, which a whole-body mock cannot show.
+    pub fn gate_stream(&self, frames: &[&str]) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.gated.lock().unwrap() = Some(GatedStream {
+            frames: frames.iter().map(|frame| (*frame).to_string()).collect(),
+            release: Arc::clone(&release),
+        });
+        release
+    }
+
+    /// Let a gated stream finish its remaining frames.
+    pub fn release_stream(&self) {
+        if let Some(gated) = self.gated.lock().unwrap().as_ref() {
+            gated.release.notify_waiters();
         }
     }
 
@@ -240,6 +272,34 @@ async fn handle(State(state): State<MockState>, request: Request) -> Response {
 
     // OpenAI-shaped
     if stream {
+        if let Some(gated) = state.gated.lock().unwrap().clone() {
+            let body = axum::body::Body::from_stream(futures_util::stream::unfold(
+                (0usize, gated),
+                |(index, gated)| async move {
+                    if index < gated.frames.len() {
+                        return Some((
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(
+                                gated.frames[index].clone(),
+                            )),
+                            (index + 1, gated),
+                        ));
+                    }
+                    if index == gated.frames.len() {
+                        gated.release.notified().await;
+                        return Some((
+                            Ok::<_, std::io::Error>(bytes::Bytes::from("data: [DONE]\n\n")),
+                            (index + 1, gated),
+                        ));
+                    }
+                    None
+                },
+            ));
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
         let payload = match control.stream_body {
             Some(payload) => payload,
             None => {

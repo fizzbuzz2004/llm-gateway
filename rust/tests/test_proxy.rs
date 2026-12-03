@@ -6,7 +6,9 @@ mod common;
 use common::{
     auth_headers, chat_payload, chat_with, chat_with_user, headers, Resp, TestApp, ACME, GLOBEX,
 };
+use http_body_util::BodyExt;
 use serde_json::{json, Map, Value};
+use tower::ServiceExt;
 
 fn chat(model: &str) -> Map<String, Value> {
     chat_with(json!({ "model": model }))
@@ -150,10 +152,15 @@ async fn gemini_translation() {
     let payload = chat("gemini-2.0-flash");
     let response = post_chat(&app, &payload, ACME).await;
     assert_eq!(response.status(), 200);
+    let body = response.json();
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        body["choices"][0]["message"]["content"],
         "Hello from Gemini"
     );
+    // Gemini's camelCase usageMetadata counters are normalised, not dropped.
+    assert_eq!(body["usage"]["prompt_tokens"], 11);
+    assert_eq!(body["usage"]["completion_tokens"], 7);
+    assert_eq!(body["usage"]["total_tokens"], 18);
 }
 
 #[tokio::test]
@@ -195,6 +202,55 @@ async fn openai_streaming_delivers_incremental_chunks() {
         lines.iter().any(|line| line.starts_with("event: usage")),
         "no usage event in {lines:?}"
     );
+}
+
+#[tokio::test]
+async fn streaming_delivers_frames_before_upstream_completes() {
+    // The mock sends one delta, then blocks. If the gateway buffered the whole
+    // body, that delta could not arrive until the upstream was released.
+    let app = TestApp::start().await;
+    let release = app
+        .upstream
+        .gate_stream(&["data: {\"choices\":[{\"delta\":{\"content\":\"He\"}}]}\n\n"]);
+
+    let payload = chat_with(json!({ "stream": true }));
+    let request =
+        app.client
+            .request_builder("/v1/chat/completions", &json!(payload), auth_headers(ACME));
+    let mut response = app
+        .router()
+        .oneshot(request)
+        .await
+        .expect("router handled request");
+    assert_eq!(response.status(), 200);
+
+    // Pull frames until the first content delta shows up, with a deadline. The
+    // upstream is still holding the connection open here.
+    let mut seen = String::new();
+    let deadline = std::time::Duration::from_secs(2);
+    let outcome = tokio::time::timeout(deadline, async {
+        while let Some(frame) = response.body_mut().frame().await {
+            let frame = frame.expect("body frame");
+            if let Some(data) = frame.data_ref() {
+                seen.push_str(&String::from_utf8_lossy(data));
+                if seen.contains("He") {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await;
+
+    assert!(
+        matches!(outcome, Ok(true)),
+        "first delta did not arrive before upstream completion; saw: {seen}"
+    );
+    // Prove the upstream was indeed still blocked at that point.
+    assert_eq!(app.upstream.request_count(), 1);
+
+    app.upstream.release_stream();
+    release.notify_one();
 }
 
 #[tokio::test]

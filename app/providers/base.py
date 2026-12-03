@@ -231,14 +231,20 @@ def normalise_usage(raw: dict[str, Any] | None) -> Usage:
     """Extract token usage from OpenAI/Anthropic/Gemini usage shapes."""
     if not raw:
         return Usage()
-    prompt = raw.get("prompt_tokens") or raw.get("input_tokens") or 0
-    completion = raw.get("completion_tokens") or raw.get("output_tokens") or 0
+    # OpenAI/Anthropic use snake_case; Gemini's `usageMetadata` uses camelCase.
+    prompt = raw.get("prompt_tokens") or raw.get("input_tokens") or raw.get("promptTokenCount") or 0
+    completion = (
+        raw.get("completion_tokens")
+        or raw.get("output_tokens")
+        or raw.get("candidatesTokenCount")
+        or 0
+    )
     cached = 0
     details = raw.get("prompt_tokens_details") or raw.get("input_tokens_details") or {}
     if isinstance(details, dict):
         cached = details.get("cached_tokens") or 0
     if not cached:
-        cached = raw.get("cache_read_input_tokens") or 0
+        cached = raw.get("cache_read_input_tokens") or raw.get("cachedContentTokenCount") or 0
     return Usage(
         prompt_tokens=int(prompt or 0),
         completion_tokens=int(completion or 0),

@@ -405,8 +405,25 @@ GATEWAY_PII_SALT=dev-salt GATEWAY_TENANTS_FILE=../config/tenants.yaml \
 | --- | --- |
 | Entry points | `llm-gateway` (server), `tenant-tool` (`keygen [prefix]`, `hash <raw_key>`) |
 | Config | Identical `GATEWAY_*` variables and `tenants.yaml` schema |
-| Test suites | `test_auth`, `test_pii`, `test_proxy`, `test_v2_security_cache`, `test_v2_observability` |
-| Container | `rust/Dockerfile` — multi-stage, runs as UID 10001; `rust/docker-compose.yml` adds Redis |
+| Test suites | `test_auth`, `test_pii`, `test_proxy`, `test_v2_security_cache`, `test_v2_observability`, `test_packaging` |
+| Container | `rust/Dockerfile` — multi-stage (Rust 1.89 builder), runs as UID 10001; `rust/docker-compose.yml` adds Redis |
+| Image build | Context is `rust/`; `rust/config/tenants.yaml` is vendored from the repo root and checked for drift by `test_packaging` |
+
+Build the container from the crate directory — the build context is `rust/`, so
+the Dockerfile never reaches outside it:
+
+```bash
+cd rust
+docker build -t llm-gateway-rust .
+docker compose up --build        # gateway + Redis; needs GATEWAY_PII_SALT in the env
+```
+
+`rust/config/tenants.yaml` is a copy of the root `config/tenants.yaml`; update
+both together (the `test_packaging` suite fails if they drift). Every
+`GATEWAY_*` variable in `rust/docker-compose.yml` is read by `Settings::apply_env`
+— that contract is also covered by `test_packaging`, so a typo fails `cargo test`
+instead of being silently ignored. `rust/scripts/check_compose.py` re-checks the
+compose file (interpolation, `COPY` sources, env names) on machines without Docker.
 
 The Python service remains the reference implementation; both are kept behaviourally
 in sync, and the Rust crate carries its own `Cargo.lock` for reproducible builds.

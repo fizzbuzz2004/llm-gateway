@@ -325,10 +325,10 @@ mod tests {
             "Hello there"
         );
         assert_eq!(response.body["choices"][0]["finish_reason"], "stop");
-        // `normalise_usage` reads prompt_tokens/input_tokens only, so Gemini's
-        // `usageMetadata` counters are not picked up — Python parity.
-        assert_eq!(response.usage.prompt_tokens, 0);
-        assert_eq!(response.usage.completion_tokens, 0);
+        // Gemini's camelCase `usageMetadata` counters are normalised.
+        assert_eq!(response.usage.prompt_tokens, 1);
+        assert_eq!(response.usage.completion_tokens, 2);
+        assert_eq!(response.body["usage"]["total_tokens"], 3);
     }
 
     #[test]
@@ -359,6 +359,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.text(), "Hello");
         assert_eq!(outcome.finish_reason.as_deref(), Some("length"));
-        assert_eq!(outcome.usage.completion_tokens, 0);
+        assert_eq!(outcome.usage.prompt_tokens, 3);
+        assert_eq!(outcome.usage.completion_tokens, 4);
     }
 }

@@ -1,4 +1,12 @@
+# Build context is rust/ — everything the Dockerfile needs lives here,
+# including the vendored config/ directory.
 target/
 tests/
 .env
+.env.*
 *.log
+.cargo/config.toml
+.git/
+.gitignore
+Dockerfile
+docker-compose.yml

@@ -62,6 +62,23 @@ pub struct ProxyContext {
     pub first_token_at: Option<Instant>,
 }
 
+/// The upstream connection a stream pump consumes.
+struct SelectedUpstream {
+    response: Option<reqwest::Response>,
+    failure: Option<GatewayError>,
+    disconnected: bool,
+}
+
+/// Route/provider labelling plus the opening frame for one stream.
+struct PumpTarget {
+    route: String,
+    provider: String,
+    opening: String,
+}
+
+/// A live stream of pre-formatted SSE frames.
+pub type FrameStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = String> + Send>>;
+
 impl ProxyContext {
     pub fn latency_ms(&self) -> f64 {
         self.started_at.elapsed().as_secs_f64() * 1000.0
@@ -800,14 +817,21 @@ impl GatewayService {
             .map_err(AttemptError::Provider)
     }
 
-    /// Proxy an SSE stream as normalised gateway frames.
+    /// Proxy an SSE stream as normalised gateway frames, emitted incrementally.
+    ///
+    /// Runs governance, picks a provider and opens the upstream connection
+    /// synchronously so configuration and auth failures still surface as normal
+    /// HTTP errors. From the first byte onwards frames are yielded as they
+    /// arrive; settlement, metrics and audit happen inside the returned stream
+    /// when it ends, so a client sees true time-to-first-token instead of a
+    /// response that only flushes at `[DONE]`.
     pub async fn stream(
-        &self,
-        context: &mut ProxyContext,
+        self: &Arc<Self>,
+        mut context: ProxyContext,
         route: &str,
-    ) -> Result<Vec<Value>, GatewayError> {
-        let routes = self.routes(context)?;
-        self.reserve_budget(context).await?;
+    ) -> Result<FrameStream, GatewayError> {
+        let routes = self.routes(&context)?;
+        self.reserve_budget(&mut context).await?;
         context.streaming = true;
 
         let mut selected: Option<(crate::providers::ProviderRoute, String)> = None;
@@ -851,10 +875,8 @@ impl GatewayService {
         request.temperature = context.request.temperature;
         request.max_tokens = context.request.max_tokens;
 
-        let started = Instant::now();
-        let mut frames: Vec<Value> = Vec::new();
-        let mut outcome = StreamOutcome::new(context.model.clone());
-        frames.push(Value::String(semantic_frame(
+        // The opening frame goes out before the upstream is even contacted.
+        let opening = semantic_frame(
             json!({
                 "id": format!("chatcmpl-{}", chrono::Utc::now().timestamp_millis()),
                 "object": "chat.completion.chunk",
@@ -863,11 +885,7 @@ impl GatewayService {
                 "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}],
             }),
             "delta",
-        )));
-
-        let mut parser = SseParser::new();
-        let mut failure: Option<GatewayError> = None;
-        let mut disconnected = false;
+        );
 
         let endpoint = adapter.endpoint(&request);
         let body = adapter.build_payload(&request);
@@ -895,25 +913,94 @@ impl GatewayService {
             builder = builder.header(name, value);
         }
 
-        match builder.send().await {
+        // Connect (and check the status) before returning, so a dead upstream is
+        // still reported with a real HTTP status rather than a mid-stream error.
+        let (response, early_failure, disconnected) = match builder.send().await {
             Err(error) => {
-                if error.is_connect() || error.is_timeout() {
-                    disconnected = true;
-                }
-                failure = Some(GatewayError::new(
-                    504,
-                    code::UPSTREAM_TIMEOUT,
-                    format!("Upstream provider '{}' timed out.", selected.provider),
-                ));
+                let timed_out = error.is_timeout();
+                let failure = if timed_out {
+                    GatewayError::new(
+                        504,
+                        code::UPSTREAM_TIMEOUT,
+                        format!("Upstream provider '{}' timed out.", selected.provider),
+                    )
+                } else {
+                    crate::error::upstream_error(&selected.provider, None)
+                };
+                (None, Some(failure), error.is_connect())
             }
             Ok(response) if !response.status().is_success() => {
                 let status = response.status().as_u16();
-                failure = Some(crate::error::upstream_error(
-                    &selected.provider,
-                    Some(status),
-                ));
+                (
+                    None,
+                    Some(crate::error::upstream_error(
+                        &selected.provider,
+                        Some(status),
+                    )),
+                    false,
+                )
             }
-            Ok(mut response) => {
+            Ok(response) => (Some(response), None, false),
+        };
+
+        self.metrics.inc_active_stream(&context.tenant.id, 1.0);
+        // The role frame is emitted before the upstream is contacted; every
+        // later frame is produced as bytes arrive.
+        Ok(Box::pin(Self::pump(
+            Arc::clone(self),
+            context,
+            SelectedUpstream {
+                response,
+                failure: early_failure,
+                disconnected,
+            },
+            PumpTarget {
+                route: route.to_string(),
+                provider: selected.provider.clone(),
+                opening,
+            },
+        )))
+    }
+
+    /// Drive one upstream SSE response, yielding normalised frames as they land.
+    ///
+    /// All terminal work (breaker state, budget settle/release, TTFT + request
+    /// metrics, audit/SIEM enqueue) happens in the tail of this generator, which
+    /// only runs if the client keeps reading. That mirrors Python's generator
+    /// semantics: a mid-stream disconnect skips settlement instead of billing
+    /// for a response the caller never received.
+    fn pump(
+        state: Arc<Self>,
+        mut context: ProxyContext,
+        upstream: SelectedUpstream,
+        target: PumpTarget,
+    ) -> impl futures_util::Stream<Item = String> + Send + 'static {
+        let SelectedUpstream {
+            response,
+            mut failure,
+            mut disconnected,
+        } = upstream;
+        let PumpTarget {
+            route,
+            provider,
+            opening,
+        } = target;
+        async_stream::stream! {
+            yield opening;
+
+            let Some(adapter) = state.registry.adapter(&provider) else {
+                yield semantic_frame(
+                    GatewayError::internal().to_payload(Some(&context.request_id)),
+                    "error",
+                );
+                yield done_frame();
+                return;
+            };
+            let started = Instant::now();
+            let mut outcome = StreamOutcome::new(context.model.clone());
+            let mut parser = SseParser::new();
+
+            if let Some(mut response) = response {
                 let mut buffer: Vec<u8> = Vec::new();
                 loop {
                     match response.chunk().await {
@@ -937,7 +1024,7 @@ impl GatewayService {
                                         if context.first_token_at.is_none() {
                                             context.first_token_at = Some(Instant::now());
                                         }
-                                        frames.push(Value::String(semantic_frame(
+                                        yield semantic_frame(
                                             json!({
                                                 "object": "chat.completion.chunk",
                                                 "model": context.model,
@@ -948,12 +1035,12 @@ impl GatewayService {
                                                 }],
                                             }),
                                             "delta",
-                                        )));
+                                        );
                                     }
                                     Ok(None) => {}
                                     Err(error) => {
                                         failure = Some(crate::error::upstream_error(
-                                            &selected.provider,
+                                            &provider,
                                             error.status,
                                         ));
                                         break;
@@ -967,16 +1054,15 @@ impl GatewayService {
                         Ok(None) => break,
                         Err(_) => {
                             disconnected = true;
-                            failure = Some(crate::error::upstream_error(&selected.provider, None));
+                            failure = Some(crate::error::upstream_error(&provider, None));
                             break;
                         }
                     }
                 }
                 if let Some(trailing) = parser.flush_trailing() {
                     if !trailing.data.is_empty() || trailing.event.is_some() {
-                        if let Ok(Some(delta)) = adapter.parse_stream_frame(&trailing, &mut outcome)
-                        {
-                            frames.push(Value::String(semantic_frame(
+                        if let Ok(Some(delta)) = adapter.parse_stream_frame(&trailing, &mut outcome) {
+                            yield semantic_frame(
                                 json!({
                                     "object": "chat.completion.chunk",
                                     "model": context.model,
@@ -987,89 +1073,81 @@ impl GatewayService {
                                     }],
                                 }),
                                 "delta",
-                            )));
+                            );
                         }
                     }
                 }
             }
-        }
 
-        if let Some(failure) = failure.filter(|_| !disconnected) {
-            self.breakers
-                .with(&context.tenant.id, &selected.provider, |b| {
-                    b.record_failure()
-                });
-            let state = self.breakers.state(&context.tenant.id, &selected.provider);
-            self.metrics
-                .set_breaker_state(&context.tenant.id, &selected.provider, state.as_str());
-            self.ledger.release(context.reservation.as_ref()).await;
-            frames.push(Value::String(semantic_frame(
-                failure.to_payload(Some(&context.request_id)),
-                "error",
-            )));
-            frames.push(Value::String(done_frame()));
-            self.observe(context, failure.status_code, Some(&failure.code));
-            self.audit(context, route, failure.status_code, &failure.code);
-            return Ok(frames);
-        }
+            if let Some(failure) = failure.filter(|_| !disconnected) {
+                state.breakers
+                    .with(&context.tenant.id, &provider, |b| b.record_failure());
+                let breaker_state = state.breakers.state(&context.tenant.id, &provider);
+                state.metrics
+                    .set_breaker_state(&context.tenant.id, &provider, breaker_state.as_str());
+                state.ledger.release(context.reservation.as_ref()).await;
+                yield semantic_frame(
+                    failure.to_payload(Some(&context.request_id)),
+                    "error",
+                );
+                yield done_frame();
+                state.observe(&context, failure.status_code, Some(&failure.code));
+                state.audit(&context, &route, failure.status_code, &failure.code);
+                return;
+            }
 
-        let mut usage = outcome.usage;
-        if usage.total_tokens() == 0 {
-            let prompt = estimate_tokens(&context.request.message_text());
-            usage = Usage {
-                prompt_tokens: prompt,
-                completion_tokens: estimate_tokens(&outcome.text()),
-                cached_tokens: 0,
-            };
-        }
-        context.usage = usage;
-        context.cost_usd = compute_cost_usd(&context.model, usage);
-        self.breakers
-            .with(&context.tenant.id, &selected.provider, |b| {
-                b.record_success()
-            });
-        self.ledger
-            .settle(
-                context.reservation.as_ref(),
-                context.cost_usd,
-                usage.total_tokens(),
-            )
-            .await;
-        self.metrics.observe_upstream(
-            &selected.provider,
-            &selected.model,
-            started.elapsed().as_secs_f64(),
-        );
+            let mut usage = outcome.usage;
+            if usage.total_tokens() == 0 {
+                let prompt = estimate_tokens(&context.request.message_text());
+                usage = Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: estimate_tokens(&outcome.text()),
+                    cached_tokens: 0,
+                };
+            }
+            context.usage = usage;
+            context.cost_usd = compute_cost_usd(&context.model, usage);
+            state.breakers
+                .with(&context.tenant.id, &provider, |b| b.record_success());
+            state.ledger
+                .settle(
+                    context.reservation.as_ref(),
+                    context.cost_usd,
+                    usage.total_tokens(),
+                )
+                .await;
+            state.metrics
+                .observe_upstream(&provider, &context.model, started.elapsed().as_secs_f64());
 
-        frames.push(Value::String(semantic_frame(
-            json!({
-                "object": "chat.completion.chunk",
-                "model": context.model,
-                "choices": [{
-                    "index": 0,
-                    "delta": {},
-                    "finish_reason": outcome.finish_reason.clone().unwrap_or_else(|| "stop".into()),
-                }],
-                "usage": {
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                    "total_tokens": usage.total_tokens(),
-                },
-                "cost_usd": crate::error::round(context.cost_usd, 8),
-                "gateway": context.meta(),
-            }),
-            "usage",
-        )));
-        frames.push(Value::String(done_frame()));
+            yield semantic_frame(
+                json!({
+                    "object": "chat.completion.chunk",
+                    "model": context.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": outcome.finish_reason.clone().unwrap_or_else(|| "stop".into()),
+                    }],
+                    "usage": {
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "total_tokens": usage.total_tokens(),
+                    },
+                    "cost_usd": crate::error::round(context.cost_usd, 8),
+                    "gateway": context.meta(),
+                }),
+                "usage",
+            );
+            yield done_frame();
 
-        if disconnected {
-            self.observe(context, 499, Some("client_disconnect"));
-            self.audit(context, route, 499, "client_disconnect");
-        } else {
-            self.observe(context, 200, None);
-            self.audit(context, route, 200, "ok");
+            if disconnected {
+                state.observe(&context, 499, Some("client_disconnect"));
+                state.audit(&context, &route, 499, "client_disconnect");
+            } else {
+                state.observe(&context, 200, None);
+                state.audit(&context, &route, 200, "ok");
+            }
         }
-        Ok(frames)
     }
 
     /// Record Prometheus + rolling-window metrics for one request.
