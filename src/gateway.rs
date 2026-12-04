@@ -87,6 +87,40 @@ struct PumpTarget {
 /// A live stream of pre-formatted SSE frames.
 pub type FrameStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = String> + Send>>;
 
+/// Keeps `gateway_active_streams` balanced for exactly one open stream.
+///
+/// `pump` clones the guard into its generator state, so the gauge drops when
+/// the stream is driven to completion *or* when the body is dropped early
+/// (client disconnect, task cancellation). The guard is `Send + Sync` and
+/// freed from whichever thread drops the last clone, so no runtime is needed.
+struct ActiveStreamGuard {
+    metrics: Arc<Metrics>,
+    tenant: String,
+    /// `false` when the metric could not be incremented (unknown tenant cap),
+    /// so the decrement never runs without a matching increment.
+    counted: bool,
+}
+
+impl ActiveStreamGuard {
+    fn new(metrics: Arc<Metrics>, tenant: &str) -> Self {
+        metrics.inc_active_stream(tenant, 1.0);
+        Self {
+            metrics,
+            tenant: tenant.to_string(),
+            counted: true,
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        if self.counted {
+            self.metrics.dec_active_stream(&self.tenant);
+            self.counted = false;
+        }
+    }
+}
+
 impl ProxyContext {
     pub fn latency_ms(&self) -> f64 {
         self.started_at.elapsed().as_secs_f64() * 1000.0
@@ -946,7 +980,7 @@ impl GatewayService {
             "delta",
         );
 
-        self.metrics.inc_active_stream(&context.tenant.id, 1.0);
+        let active = ActiveStreamGuard::new(Arc::clone(&self.metrics), &context.tenant.id);
         Ok(Box::pin(Self::pump(
             Arc::clone(self),
             context,
@@ -959,6 +993,7 @@ impl GatewayService {
                 provider,
                 opening,
             },
+            active,
         )))
     }
 
@@ -1158,6 +1193,7 @@ impl GatewayService {
         mut context: ProxyContext,
         upstream: SelectedUpstream,
         target: PumpTarget,
+        active: ActiveStreamGuard,
     ) -> impl futures_util::Stream<Item = String> + Send + 'static {
         let SelectedUpstream {
             response,
@@ -1170,9 +1206,20 @@ impl GatewayService {
         } = target;
         let mut response = response;
         let mut failure: Option<GatewayError> = None;
-        let mut disconnected = false;
+        /// Why reading the upstream body stopped early.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Stop {
+            /// The upstream frame itself reported an error.
+            UpstreamError,
+            /// The transport broke before the upstream finished.
+            UpstreamDropped,
+        }
+        let mut stop: Option<Stop> = None;
         debug_assert_eq!(adapter_provider, provider);
         async_stream::stream! {
+            // Moved into the generator so the gauge drops on completion,
+            // early return, or when the body is dropped mid-stream.
+            let _active = active;
             yield opening;
 
             let Some(adapter) = state.registry.adapter(&provider) else {
@@ -1230,6 +1277,7 @@ impl GatewayService {
                                             &provider,
                                             error.status,
                                         ));
+                                        stop = Some(Stop::UpstreamError);
                                         break;
                                     }
                                 }
@@ -1240,8 +1288,10 @@ impl GatewayService {
                         }
                         Ok(None) => break,
                         Err(_) => {
-                            disconnected = true;
+                            // The upstream body failed mid-flight: this is an
+                            // upstream fault, not a client disconnect.
                             failure = Some(crate::error::upstream_error(&provider, None));
+                            stop = Some(Stop::UpstreamDropped);
                             break;
                         }
                     }
@@ -1266,20 +1316,30 @@ impl GatewayService {
                 }
             }
 
-            if let Some(failure) = failure.filter(|_| !disconnected) {
+            if let Some(failure) = failure.filter(|_| stop.is_some()) {
                 state.breakers
                     .with(&context.tenant.id, &provider, |b| b.record_failure());
                 let breaker_state = state.breakers.state(&context.tenant.id, &provider);
                 state.metrics
                     .set_breaker_state(&context.tenant.id, &provider, breaker_state.as_str());
+                // Never bill a stream that broke: release the pre-flight
+                // reservation instead of settling the partial usage.
                 state.ledger.release(context.reservation.as_ref()).await;
-                yield semantic_frame(
-                    failure.to_payload(Some(&context.request_id)),
-                    "error",
-                );
+                let code = if stop == Some(Stop::UpstreamDropped) {
+                    code::UPSTREAM_ERROR
+                } else {
+                    failure.code.as_str()
+                };
+                context.usage = Usage::default();
+                context.cost_usd = 0.0;
+                let mut payload = failure.to_payload(Some(&context.request_id));
+                if let Value::Object(map) = &mut payload {
+                    map.insert("code".into(), json!(code));
+                }
+                yield semantic_frame(payload, "error");
                 yield done_frame();
-                state.observe(&context, failure.status_code, Some(&failure.code));
-                state.audit(&context, &route, failure.status_code, &failure.code);
+                state.observe(&context, failure.status_code, Some(code));
+                state.audit(&context, &route, failure.status_code, code);
                 return;
             }
 
@@ -1347,13 +1407,11 @@ impl GatewayService {
             );
             yield done_frame();
 
-            if disconnected {
-                state.observe(&context, 499, Some("client_disconnect"));
-                state.audit(&context, &route, 499, "client_disconnect");
-            } else {
-                state.observe(&context, 200, None);
-                state.audit(&context, &route, 200, "ok");
-            }
+            // Reaching here means the upstream finished normally; a client
+            // that disconnected early never resumes this generator, so it is
+            // recorded by `StreamBody::poll_next` rather than here.
+            state.observe(&context, 200, None);
+            state.audit(&context, &route, 200, "ok");
         }
     }
 

@@ -528,8 +528,24 @@ impl Metrics {
         );
     }
 
+    /// Count a stream the client abandoned before the upstream finished.
+    pub fn record_client_disconnect(&self, tenant: &str) {
+        self.inc("gateway_errors_total", &[tenant, "client_disconnect"], 1.0);
+    }
+
     pub fn inc_active_stream(&self, tenant: &str, delta: f64) {
         self.inc("gateway_active_streams", &[tenant], delta);
+    }
+
+    /// Decrement the open-stream gauge, never below zero.
+    ///
+    /// The gauge is a count, not a signed balance: a missed increment (for
+    /// example a stream dropped before its first poll) must not leave a
+    /// negative value that later masks real leaks.
+    pub fn dec_active_stream(&self, tenant: &str) {
+        self.with_series("gateway_active_streams", &[tenant], |series| {
+            series.value = (series.value - 1.0).max(0.0);
+        });
     }
 
     pub fn set_inflight(&self, tenant: &str, value: f64) {

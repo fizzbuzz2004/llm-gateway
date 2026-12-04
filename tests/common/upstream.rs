@@ -14,6 +14,7 @@ use axum::routing::post;
 use axum::Router;
 use serde_json::{json, Map, Value};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
@@ -34,10 +35,16 @@ pub struct Control {
     pub fail_provider: Option<String>,
 }
 
-/// A scripted stream: fixed frames, then a wait for the test to release it.
+/// A scripted stream: chunks written one by one, so a test controls exactly
+/// where TCP boundaries fall, then optionally an abrupt connection abort.
 #[derive(Clone)]
 pub struct GatedStream {
-    pub frames: Vec<String>,
+    /// Raw byte chunks, so a test can split a UTF-8 code point.
+    pub frames: Vec<Vec<u8>>,
+    /// Drop the connection after the last frame instead of ending cleanly.
+    pub abort: bool,
+    /// Keep the connection open after the last frame until released.
+    pub hold: bool,
     pub release: Arc<tokio::sync::Notify>,
 }
 
@@ -47,6 +54,7 @@ struct MockState {
     requests: Arc<Mutex<Vec<Recorded>>>,
     usage: Arc<Mutex<Value>>,
     gated: Arc<Mutex<Option<GatedStream>>>,
+    aborted: Arc<AtomicUsize>,
 }
 
 /// A live mock upstream; shut down when dropped.
@@ -56,6 +64,7 @@ pub struct MockUpstream {
     requests: Arc<Mutex<Vec<Recorded>>>,
     usage: Arc<Mutex<Value>>,
     gated: Arc<Mutex<Option<GatedStream>>>,
+    aborted: Arc<AtomicUsize>,
     shutdown: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
@@ -67,11 +76,13 @@ impl MockUpstream {
             json!({"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}),
         ));
         let gated: Arc<Mutex<Option<GatedStream>>> = Arc::new(Mutex::new(None));
+        let aborted = Arc::new(AtomicUsize::new(0));
         let state = MockState {
             control: Arc::clone(&control),
             requests: Arc::clone(&requests),
             usage: Arc::clone(&usage),
             gated: Arc::clone(&gated),
+            aborted: Arc::clone(&aborted),
         };
         // All providers share one base URL, so the real adapter paths are
         // mounted directly: OpenAI /v1/chat/completions, Anthropic /v1/messages,
@@ -99,6 +110,7 @@ impl MockUpstream {
             requests,
             usage,
             gated,
+            aborted,
             shutdown: Arc::new(Mutex::new(Some(tx))),
         }
     }
@@ -108,12 +120,61 @@ impl MockUpstream {
     /// Lets a test prove the gateway forwards bytes before the upstream is
     /// finished, which a whole-body mock cannot show.
     pub fn gate_stream(&self, frames: &[&str]) -> Arc<tokio::sync::Notify> {
+        self.scripted(frames, false, true)
+    }
+
+    /// Write `chunks` as separate body frames, then end the stream cleanly.
+    ///
+    /// Each entry is its own write, so a caller can split one SSE frame across
+    /// entries and prove reassembly. Nothing is appended: include `data:
+    /// [DONE]` (or a provider terminator) yourself when the test needs it.
+    pub fn script_stream(&self, chunks: &[&str]) -> Arc<tokio::sync::Notify> {
+        self.scripted(chunks, false, false)
+    }
+
+    /// Write `chunks`, keep the connection open, and let the test release it.
+    pub fn hold_stream(&self, chunks: &[&str]) -> Arc<tokio::sync::Notify> {
+        self.scripted(chunks, false, true)
+    }
+
+    /// Write `chunks`, then drop the connection with no terminator frame.
+    pub fn abort_stream(&self, chunks: &[&str]) -> Arc<tokio::sync::Notify> {
+        self.scripted(chunks, true, false)
+    }
+
+    fn scripted(&self, chunks: &[&str], abort: bool, hold: bool) -> Arc<tokio::sync::Notify> {
+        let owned: Vec<Vec<u8>> = chunks
+            .iter()
+            .map(|chunk| chunk.as_bytes().to_vec())
+            .collect();
+        self.scripted_bytes(owned, abort, hold)
+    }
+
+    /// Write raw byte chunks, allowing a split inside a UTF-8 code point.
+    pub fn script_bytes(&self, chunks: &[&[u8]]) -> Arc<tokio::sync::Notify> {
+        let owned: Vec<Vec<u8>> = chunks.iter().map(|chunk| chunk.to_vec()).collect();
+        self.scripted_bytes(owned, false, false)
+    }
+
+    fn scripted_bytes(
+        &self,
+        frames: Vec<Vec<u8>>,
+        abort: bool,
+        hold: bool,
+    ) -> Arc<tokio::sync::Notify> {
         let release = Arc::new(tokio::sync::Notify::new());
         *self.gated.lock().unwrap() = Some(GatedStream {
-            frames: frames.iter().map(|frame| (*frame).to_string()).collect(),
+            frames,
+            abort,
+            hold,
             release: Arc::clone(&release),
         });
         release
+    }
+
+    /// How many scripted streams were cut off mid-flight.
+    pub fn aborted_streams(&self) -> usize {
+        self.aborted.load(Ordering::SeqCst)
     }
 
     /// Let a gated stream finish its remaining frames.
@@ -189,6 +250,51 @@ fn sse_response(payload: String) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Write scripted chunks as separate body frames, then finish normally or drop
+/// the connection mid-stream so `reqwest` sees a transport error.
+fn scripted_stream(scripted: GatedStream, aborted: Arc<AtomicUsize>) -> Response {
+    let frames = scripted.frames.clone();
+    let abort = scripted.abort;
+    let hold = scripted.hold;
+    let release = Arc::clone(&scripted.release);
+    if abort {
+        aborted.fetch_add(1, Ordering::SeqCst);
+    }
+    let body = axum::body::Body::from_stream(futures_util::stream::unfold(0usize, move |index| {
+        let frames = frames.clone();
+        let release = Arc::clone(&release);
+        async move {
+            if index < frames.len() {
+                return Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from(frames[index].clone())),
+                    index + 1,
+                ));
+            }
+            if index == frames.len() && hold {
+                release.notified().await;
+                return Some((Ok::<_, std::io::Error>(bytes::Bytes::new()), index + 1));
+            }
+            if abort {
+                // The body errors without a terminator: hyper resets the
+                // connection, like an upstream that crashes mid-response.
+                return Some((
+                    Err::<bytes::Bytes, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "upstream dropped the connection",
+                    )),
+                    index + 1,
+                ));
+            }
+            None
+        }
+    }));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn handle(State(state): State<MockState>, request: Request) -> Response {
     let path = request.uri().path().to_string();
     let headers = request.headers().clone();
@@ -242,6 +348,9 @@ async fn handle(State(state): State<MockState>, request: Request) -> Response {
 
     if is_anthropic {
         if stream {
+            if let Some(scripted) = state.gated.lock().unwrap().clone() {
+                return scripted_stream(scripted, Arc::clone(&state.aborted));
+            }
             return sse_response(control.stream_body.clone().unwrap_or_else(anthropic_stream));
         }
         return axum::Json(json!({
@@ -255,6 +364,11 @@ async fn handle(State(state): State<MockState>, request: Request) -> Response {
     }
 
     if is_gemini {
+        if stream {
+            if let Some(scripted) = state.gated.lock().unwrap().clone() {
+                return scripted_stream(scripted, Arc::clone(&state.aborted));
+            }
+        }
         return axum::Json(json!({
             "candidates": [{
                 "content": {"parts": [{"text": "Hello from Gemini"}]},
@@ -272,33 +386,8 @@ async fn handle(State(state): State<MockState>, request: Request) -> Response {
 
     // OpenAI-shaped
     if stream {
-        if let Some(gated) = state.gated.lock().unwrap().clone() {
-            let body = axum::body::Body::from_stream(futures_util::stream::unfold(
-                (0usize, gated),
-                |(index, gated)| async move {
-                    if index < gated.frames.len() {
-                        return Some((
-                            Ok::<_, std::io::Error>(bytes::Bytes::from(
-                                gated.frames[index].clone(),
-                            )),
-                            (index + 1, gated),
-                        ));
-                    }
-                    if index == gated.frames.len() {
-                        gated.release.notified().await;
-                        return Some((
-                            Ok::<_, std::io::Error>(bytes::Bytes::from("data: [DONE]\n\n")),
-                            (index + 1, gated),
-                        ));
-                    }
-                    None
-                },
-            ));
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/event-stream")
-                .body(body)
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        if let Some(scripted) = state.gated.lock().unwrap().clone() {
+            return scripted_stream(scripted, Arc::clone(&state.aborted));
         }
         let payload = match control.stream_body {
             Some(payload) => payload,

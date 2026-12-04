@@ -357,13 +357,44 @@ impl Drop for SlotGuard {
 struct StreamBody {
     guard: Option<SlotGuard>,
     frames: crate::gateway::FrameStream,
+    metrics: Arc<crate::metrics::Metrics>,
+    tenant_id: String,
+    request_id: String,
+    /// Set once the generator yields its final frame.
+    finished: bool,
 }
 
 impl StreamBody {
-    fn new(guard: SlotGuard, frames: crate::gateway::FrameStream) -> Self {
+    fn new(
+        guard: SlotGuard,
+        frames: crate::gateway::FrameStream,
+        metrics: Arc<crate::metrics::Metrics>,
+        tenant_id: String,
+        request_id: String,
+    ) -> Self {
         Self {
             guard: Some(guard),
             frames,
+            metrics,
+            tenant_id,
+            request_id,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for StreamBody {
+    fn drop(&mut self) {
+        // Dropped before the generator finished: hyper cancels the body when
+        // the client goes away, so this is a mid-stream client disconnect.
+        // The generator never resumes, so it cannot record this itself.
+        if !self.finished {
+            self.metrics.record_client_disconnect(&self.tenant_id);
+            tracing::info!(
+                event = "llm_gateway.stream_client_disconnect",
+                request_id = %self.request_id,
+                tenant = %self.tenant_id,
+            );
         }
     }
 }
@@ -384,6 +415,7 @@ impl futures_util::Stream for StreamBody {
             }
             std::task::Poll::Ready(None) => {
                 // Completed: release the slot now, before the body is dropped.
+                self.finished = true;
                 self.guard.take();
                 std::task::Poll::Ready(None)
             }
@@ -489,7 +521,13 @@ async fn proxy(
                 ("X-Request-Id", context.request_id.clone()),
             ])
         };
-        let body = Body::from_stream(StreamBody::new(guard, frames));
+        let body = Body::from_stream(StreamBody::new(
+            guard,
+            frames,
+            Arc::clone(&state.metrics),
+            tenant.id.clone(),
+            context.request_id.clone(),
+        ));
         let mut response = Response::new(body);
         *response.status_mut() = StatusCode::OK;
         *response.headers_mut() = headers;
