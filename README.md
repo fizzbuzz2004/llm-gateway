@@ -225,8 +225,8 @@ or interval, failures back off exponentially, and drops are counted in
 
 ### 7. Horizontal scaling
 
-The process is stateless. Budgets, rate-limit buckets, in-flight counts and cache
-entries all live in Redis, so replicas can be added freely:
+Budgets, rate-limit buckets, in-flight counts and cache entries live in Redis, so
+replicas can be added freely:
 
 ```bash
 docker compose up -d --scale gateway=3
@@ -235,6 +235,185 @@ docker compose up -d --scale gateway=3
 In-flight tracking uses a sorted set scored by start time; entries older than the
 timeout are pruned on every read, so a crashed replica cannot permanently consume
 capacity.
+
+Some state is intentionally per-process. The full breakdown, the effect on
+effective thresholds, and the alerts that catch the difference are in
+[Multi-Replica Deployment & State Consistency](#multi-replica-deployment--state-consistency).
+
+## Multi-Replica Deployment & State Consistency
+
+The gateway is **stateless for governance**: everything a request must be
+rejected on is shared when Redis is configured. A handful of resilience and
+observability structures are deliberately local to each process, because making
+them distributed would add a round trip to every request for little benefit.
+
+### What is shared (Redis) vs. local (per replica)
+
+| Component | State | Where it lives | Multi-replica behaviour |
+| --- | --- | --- | --- |
+| `RateLimiter` | Per-tenant token bucket (tokens, refill timestamp) | `StorageBackend`, atomic Lua `TOKEN_BUCKET_LUA` | **Shared.** `GATEWAY_DEFAULT_RATE_PER_SECOND` is a cluster-wide rate. |
+| `ConcurrencyGuard` | In-flight request set per tenant | Redis sorted set, scored by start time | **Shared.** `max_concurrent_requests` is a cluster-wide cap. Stale members expire after 300 s. |
+| `BudgetLedger` | Reserved/settled USD and token counters | Redis keys, `incr_capped` / `incr_float` | **Shared.** Reserving before the upstream call keeps concurrent replicas from overspending. |
+| `SemanticCache` | Exact entries, vectors, per-tenant index | Redis (or memory) | **Shared.** A hit on any replica serves the response. |
+| `BreakerRegistry` | `(tenant, provider)` breaker state, failure counts, half-open probes | Process `Mutex<BTreeMap>` | **Local.** Each replica opens and closes independently. |
+| `LatencyTracker` | Rolling 512-sample p50/p95/p99 window | Process `VecDeque` | **Local.** `/admin/metrics/summary` describes one replica. |
+| `Metrics` | Prometheus counters/gauges/histograms | Process memory, exposed at `/metrics` | **Local;** the scraper aggregates across targets. Never sum two `rate()` results calculated on one instance. |
+| Secrets cache | Resolved credentials with TTL | Process `Mutex<HashMap>` | **Local.** Each replica resolves once; a rotation propagates per replica after the TTL. |
+| Audit/SIEM buffer | Batched records before export | Process channel | **Local.** Every replica exports its own batch; sinks must tolerate interleaving. |
+| Tenant catalogue | Keys, budgets, RBAC | File loaded at startup | **Local snapshot.** Rolling restarts pick up changes; there is no live reload. |
+
+The one shared structure with a benign race is the semantic-cache index: it is a
+JSON list read-modify-written on store, so two replicas storing simultaneously
+can drop one index entry. The entries themselves remain (exact-tier hits still
+work) and the TTL bounds the loss; it is not a correctness issue for budgets or
+quotas.
+
+### Effective thresholds across N replicas
+
+Shared limits stay exactly as configured. Per-process thresholds multiply:
+
+| Setting | With 1 replica | With N replicas |
+| --- | --- | --- |
+| `rate_per_second`, `burst` | as configured | as configured (shared bucket) |
+| `max_concurrent_requests` | as configured | as configured (shared set) |
+| `monthly_budget_usd`, token budget | as configured | as configured (shared counter) |
+| `BREAKER_FAILURE_THRESHOLD` | as configured | up to `N × threshold` upstream failures before **every** replica has opened its breaker |
+| `BREAKER_HALF_OPEN_MAX_CALLS` | 1 probe per window | up to `N` concurrent probes (one per replica) |
+| `connection`/`fd` usage | 1 × pool | N × pool — size `ulimit -n` and the upstream quota accordingly |
+
+Two consequences worth planning for:
+
+* **Circuit breakers open later than they look.** With `threshold = 5` and 10
+  replicas, the first ~50 failures are spread out and may not trip any single
+  breaker. Lower the threshold (or accept the slower trip) when scaling out. The
+  inverse also holds: a healthy replica keeps serving while another has the
+  provider open, which is the desired blast-radius behaviour.
+* **Rolling restarts reset local state.** Breakers close, latency windows empty
+  and the secrets cache re-resolves. Shared counters are unaffected, so a
+  restart never refunds budget or resets a rate limit.
+
+### Readiness, health and degraded mode
+
+`/healthz` and `/readyz` report the active backend so a load balancer can tell a
+cluster-safe replica from a process-local one:
+
+```json
+{
+  "status": "ok",
+  "storage": "ok",
+  "storage_mode": "memory",
+  "degraded": "redis configured but the connection failed; state is process-local"
+}
+```
+
+* `storage_mode` is `redis` or `memory`.
+* `degraded` is `null` in a normal startup, and a human-readable reason when Redis
+  was configured but unreachable, so the process fell back to memory.
+* `/readyz` stays **ready** in that case: a single degraded replica can still
+  serve. Treat `degraded` as "remove from the cluster-safe pool", not
+  "unhealthy", otherwise a Redis blip would take down every replica at once.
+* The same information is on `/admin/metrics/summary` (`storage_mode`,
+  `degraded`, `replicas`).
+
+Two gauges back the probes, so a scrape-only deployment can alert without a
+separate health check:
+
+| Metric | Meaning |
+| --- | --- |
+| `gateway_storage_shared` | `1` = Redis-backed shared state, `0` = process-local memory |
+| `gateway_storage_degraded` | `1` = Redis was configured but the process fell back to memory |
+
+### Recommended Prometheus rules
+
+```yaml
+groups:
+  - name: llm-gateway-replication
+    rules:
+      # A replica that cannot see shared state must not take traffic in a
+      # multi-replica deployment.
+      - alert: GatewayStorageNotShared
+        expr: gateway_storage_shared == 0 and on() (count(up{job="llm-gateway"}) > 1)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Gateway replica is not using Redis but other replicas exist"
+          description: "Quotas and budgets are no longer consistent across replicas."
+
+      - alert: GatewayStorageDegraded
+        expr: gateway_storage_degraded == 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Gateway fell back to in-memory storage"
+
+      # Scrape each replica separately; a breaker opening on one replica only is
+      # normal, but the same provider open everywhere is a real outage.
+      - alert: GatewayBreakerOpenOnMajority
+        expr: |
+          sum by (provider) (gateway_circuit_breaker_state == 2)
+            /
+          count by (provider) (gateway_circuit_breaker_state)
+            > 0.5
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.provider }} on most replicas"
+
+      - alert: GatewayUpstreamTimeoutRate
+        expr: |
+          sum(rate(gateway_errors_total{code="upstream_timeout"}[5m]))
+            /
+          clamp_min(sum(rate(gateway_requests_total[5m])), 0.001)
+            > 0.05
+        for: 10m
+        labels: { severity: warning }
+
+      # Per-replica latency windows under-report during a rollout; watch the
+      # histogram for the cluster-wide view instead.
+      - alert: GatewayP99LatencyHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(gateway_request_duration_seconds_bucket[5m]))) > 10
+        for: 10m
+        labels: { severity: warning }
+
+      - alert: GatewayBudgetRejections
+        expr: increase(gateway_budget_rejections_total[30m]) > 0
+        for: 0m
+        labels: { severity: info }
+        annotations:
+          summary: "Tenant hit a budget ceiling (402s expected, verify which tenant)"
+
+      # Dense embeddings failing means the cache is running on lexical matching.
+      - alert: GatewayEmbeddingFallback
+        expr: |
+          sum(rate(gateway_embedding_requests_total{result="error"}[10m]))
+            /
+          clamp_min(sum(rate(gateway_embedding_requests_total[10m])), 0.001) > 0.2
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Over 20% of embedding calls are failing; semantic recall degraded"
+```
+
+### Operational guidelines
+
+1. **Run one replica or Redis, never several replicas on memory.** Memory mode is
+   for development and single-node deployments; budget and rate limits are then
+   per process.
+2. **Scrape every replica** (`honor_labels: false`, unique `instance`). Counters
+   are per process, so aggregate with `sum by (…)` before `rate()`.
+3. **Do not use `gateway_request_duration_seconds` from one instance** to judge
+   cluster latency; the histogram is per target and the rolling summary on
+   `/admin/metrics/summary` is a single replica's window.
+4. **Lower breaker thresholds as replica count grows**, and keep
+   `BREAKER_HALF_OPEN_MAX_CALLS = 1` so each replica sends at most one probe.
+5. **Size file descriptors per replica**: `ulimit -n` should exceed
+   `replicas × (in-flight cap + idle pool)`.
+6. **Roll out one replica at a time.** A restart resets breakers, so a rolling
+   deploy temporarily under-protects a provider that was open everywhere.
+7. **Keep `GATEWAY_REDIS_PREFIX` identical across replicas** — differing prefixes
+   silently partition budgets into independent namespaces.
 
 ## Configuration reference
 

@@ -34,6 +34,16 @@ Decisions worth remembering:
 - The build cache is often kept out of the tree via a git-ignored
   `.cargo/config.toml`; delete or rewrite it on another machine — the default
   target dir is fine.
+- Shared vs. local state is a design property, not an accident: quotas,
+  budgets, in-flight counts and the cache are in `StorageBackend`; breakers,
+  latency windows, Prometheus state and the secrets cache are per process.
+  `README.md` §"Multi-Replica Deployment & State Consistency" is the source of
+  truth. `/healthz`, `/readyz` and `gateway_storage_{shared,degraded}` expose
+  `StorageBackend::kind()` / `degraded_reason()`; keep `/readyz` ready during a
+  Redis fallback (only the `degraded` field changes).
+- The semantic cache's dense embedder is behind `EmbeddingProvider` (async).
+  `HttpEmbeddingProvider` is OpenAI-compatible, namespaced `<model>-d<dims>`, and
+  must always degrade to `HashingEmbedder` — never fail a request.
 
 ## Packaging
 

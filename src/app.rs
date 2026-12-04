@@ -618,6 +618,10 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({
         "status": if ok { "ok" } else { "degraded" },
         "storage": if ok { "ok" } else { "down" },
+        // `memory` means state is process-local: do not treat this replica as
+        // interchangeable with others behind a load balancer.
+        "storage_mode": state.backend.kind(),
+        "degraded": state.backend.degraded_reason(),
     }))
     .into_response()
 }
@@ -625,9 +629,17 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
     let storage_ok = state.backend.ping().await;
     let tenants_loaded = state.tenants.read().unwrap().tenants.len();
+    let degraded = state.backend.degraded_reason();
     Json(json!({
+        // Readiness deliberately ignores the fallback: one replica must still be
+        // able to serve. `degraded` is the signal that it is not cluster-safe.
         "ready": storage_ok && tenants_loaded > 0,
-        "checks": {"storage": storage_ok, "tenants_loaded": tenants_loaded},
+        "checks": {
+            "storage": storage_ok,
+            "storage_mode": state.backend.kind(),
+            "tenants_loaded": tenants_loaded,
+        },
+        "degraded": degraded,
     }))
     .into_response()
 }
@@ -647,6 +659,16 @@ async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
             }
         }
     }
+    // Publish the backend mode as a gauge: 1 = redis, 0 = process-local memory.
+    let redis = state.backend.supports_scripting();
+    state.metrics.set_storage_backend(redis);
+    state
+        .metrics
+        .set_degraded(if state.backend.degraded_reason().is_some() {
+            1
+        } else {
+            0
+        });
     let (body, content_type) = state.metrics.render();
     let mut response = Response::new(Body::from(body));
     response
@@ -663,10 +685,12 @@ async fn metrics_summary(State(state): State<Arc<AppState>>) -> Response {
         "secrets": state.secrets.stats(),
         "guardrails": {"enabled": state.settings.guardrails_enabled},
         "tracing": {"enabled": state.settings.otel_endpoint.is_some()},
+        "storage_mode": state.backend.kind(),
+        "degraded": state.backend.degraded_reason(),
         "replicas": if state.backend.supports_scripting() {
-            "stateless - all counters in Redis"
+            "stateless - shared counters in Redis; breakers and latency windows stay per-replica"
         } else {
-            "single-process (in-memory)"
+            "single-process (in-memory); do not scale behind a load balancer"
         },
     }))
     .into_response()

@@ -222,6 +222,20 @@ impl Metrics {
                 &[],
             );
             add(
+                "gateway_storage_shared",
+                "1 when state is shared via Redis, 0 when it is process-local memory.",
+                "gauge",
+                vec![],
+                &[],
+            );
+            add(
+                "gateway_storage_degraded",
+                "1 when Redis was configured but the process fell back to memory.",
+                "gauge",
+                vec![],
+                &[],
+            );
+            add(
                 "gateway_guardrail_blocks_total",
                 "Requests blocked by a guardrail.",
                 "counter",
@@ -441,6 +455,16 @@ impl Metrics {
 
     pub fn inc_cache_operation(&self, kind: &str, result: &str) {
         self.inc("gateway_cache_operations_total", &[kind, result], 1.0);
+    }
+
+    /// Publish whether cross-replica state is shared (1) or local (0).
+    pub fn set_storage_backend(&self, redis: bool) {
+        self.set("gateway_storage_shared", &[], if redis { 1.0 } else { 0.0 });
+    }
+
+    /// Publish whether the process is running in a degraded fallback mode.
+    pub fn set_degraded(&self, degraded: u8) {
+        self.set("gateway_storage_degraded", &[], degraded as f64);
     }
 
     /// Embedding attempts for the semantic cache, by outcome and vector space.

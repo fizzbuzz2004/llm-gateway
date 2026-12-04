@@ -4,7 +4,7 @@
 //! fallback paths (no endpoint, upstream 500, timeout) and dimension handling.
 mod common;
 
-use common::{chat_with, MockEmbeddings, TestApp, ACME};
+use common::{auth_headers, chat_with, MockEmbeddings, TestApp, ACME};
 use llm_gateway::cache::{
     cosine_similarity, CacheSettings, EmbeddingProvider, HttpEmbeddingConfig,
     HttpEmbeddingProvider, SemanticCache,
@@ -245,4 +245,113 @@ fn dimensions_from_settings_are_validated() {
 
     let unset = Settings::default();
     assert!(HttpEmbeddingConfig::from_settings(&unset).is_none());
+}
+
+#[tokio::test]
+async fn dense_cache_hit_through_the_full_http_proxy() {
+    let mock = MockEmbeddings::start_with_dimensions(8).await;
+    let app = TestApp::start().await;
+
+    // Simulate operator configuration: a dense endpoint plus a strict
+    // threshold, which only the provider's vectors can satisfy.
+    let harness =
+        llm_gateway::testkit::Harness::with_settings(&app.upstream.base_url, |settings| {
+            settings.embedding_base_url = Some(mock.base_url.clone());
+            settings.embedding_model = "text-embedding-3-small".into();
+            settings.embedding_dimensions = 8;
+            settings.embedding_timeout_seconds = 2.0;
+        })
+        .await;
+    harness.update_tenant("acme", |tenant| {
+        tenant.cache_similarity_threshold = 0.99;
+    });
+    let client = common::Client::new(harness.router());
+
+    let first = chat_with(json!({
+        "model": "gpt-4o",
+        "messages": [{ "role": "user", "content": "quarterly revenue totals" }],
+    }));
+    let response = client
+        .post_json("/v1/chat/completions", &json!(first), auth_headers(ACME))
+        .await;
+    assert_eq!(response.status(), 200, "body: {}", response.text());
+    let upstream_calls = app.upstream.request_count();
+
+    // "earnings figures" shares no words with the stored prompt; only the
+    // dense provider can bring it over the 0.99 threshold.
+    let paraphrase = chat_with(json!({
+        "model": "gpt-4o",
+        "messages": [{ "role": "user", "content": "earnings figures" }],
+    }));
+    let hit = client
+        .post_json(
+            "/v1/chat/completions",
+            &json!(paraphrase),
+            auth_headers(ACME),
+        )
+        .await;
+    assert_eq!(hit.status(), 200, "body: {}", hit.text());
+    let body = hit.json();
+    assert_eq!(
+        body["gateway"]["cache"],
+        json!({ "hit": true, "kind": "hit" }),
+        "dense paraphrase was not served from cache: {body}"
+    );
+    assert_eq!(
+        app.upstream.request_count(),
+        upstream_calls,
+        "a cache hit must not reach the upstream provider"
+    );
+    assert!(
+        mock.calls() >= 2,
+        "the embedding endpoint was not consulted"
+    );
+
+    // The metrics endpoint records the hit, not just the misses.
+    let metrics = client.get("/metrics").await.text();
+    assert!(
+        metrics.contains("gateway_cache_operations_total{kind=\"lookup\",result=\"hit\"}"),
+        "cache hit metric missing"
+    );
+}
+
+#[tokio::test]
+async fn dense_failure_through_the_proxy_still_serves_lexical_hits() {
+    let mock = MockEmbeddings::start().await;
+    mock.fail_with_500();
+    let app = TestApp::start().await;
+    let harness =
+        llm_gateway::testkit::Harness::with_settings(&app.upstream.base_url, |settings| {
+            settings.embedding_base_url = Some(mock.base_url.clone());
+            settings.embedding_dimensions = 4;
+            settings.embedding_timeout_seconds = 1.0;
+        })
+        .await;
+    let client = common::Client::new(harness.router());
+
+    let first = chat_with(json!({
+        "model": "gpt-4o",
+        "messages": [{ "role": "user", "content": "Summarise Q3 revenue figures please" }],
+    }));
+    let response = client
+        .post_json("/v1/chat/completions", &json!(first), auth_headers(ACME))
+        .await;
+    assert_eq!(response.status(), 200);
+
+    // Lexical near-duplicate: served by the hashing fallback, not the provider.
+    let repeat = chat_with(json!({
+        "model": "gpt-4o",
+        "messages": [{ "role": "user", "content": "Summarise Q3 revenue figures" }],
+    }));
+    let hit = client
+        .post_json("/v1/chat/completions", &json!(repeat), auth_headers(ACME))
+        .await;
+    assert_eq!(hit.status(), 200);
+    assert_eq!(hit.json()["gateway"]["cache"]["hit"], true);
+
+    let metrics = client.get("/metrics").await.text();
+    assert!(
+        metrics.contains("gateway_embedding_requests_total{result=\"error\""),
+        "embedding failures were not counted: {metrics}"
+    );
 }

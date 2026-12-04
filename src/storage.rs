@@ -123,6 +123,20 @@ pub trait StorageBackend: Send + Sync {
         false
     }
 
+    /// Backend kind for health output and metrics: `memory` or `redis`.
+    fn kind(&self) -> &'static str {
+        if self.supports_scripting() {
+            "redis"
+        } else {
+            "memory"
+        }
+    }
+
+    /// Reason the backend is degraded (for example, a Redis fallback).
+    fn degraded_reason(&self) -> Option<&str> {
+        None
+    }
+
     async fn eval_script(&self, _script: &str, _keys: &[String], _args: &[String]) -> ScriptReply {
         ScriptReply::Nil
     }
@@ -154,11 +168,26 @@ struct Bucket {
 pub struct MemoryBackend {
     values: Mutex<HashMap<String, Entry>>,
     buckets: Mutex<HashMap<String, Bucket>>,
+    /// Set when Redis was configured but the process fell back to memory.
+    degraded_reason: Option<String>,
 }
 
 impl MemoryBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// In-memory backend that reports why it is not using the configured Redis.
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Self {
+            degraded_reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Why the process is running without its configured shared backend.
+    pub fn degraded_reason(&self) -> Option<&str> {
+        self.degraded_reason.as_deref()
     }
 
     fn read_locked(values: &mut HashMap<String, Entry>, key: &str) -> Option<String> {
@@ -279,6 +308,10 @@ impl StorageBackend for MemoryBackend {
     async fn close(&self) {
         self.values.lock().unwrap().clear();
         self.buckets.lock().unwrap().clear();
+    }
+
+    fn degraded_reason(&self) -> Option<&str> {
+        self.degraded_reason.as_deref()
     }
 }
 
@@ -511,8 +544,16 @@ pub async fn build_backend(url: Option<&str>, prefix: &str) -> Box<dyn StorageBa
                     return Box::new(backend);
                 }
                 tracing::warn!(event = "redis_unavailable_falling_back_to_memory");
+                return Box::new(MemoryBackend::degraded(
+                    "redis configured but unreachable at startup; state is process-local",
+                ));
             }
-            Err(_) => tracing::warn!(event = "redis_unavailable_falling_back_to_memory"),
+            Err(_) => {
+                tracing::warn!(event = "redis_unavailable_falling_back_to_memory");
+                return Box::new(MemoryBackend::degraded(
+                    "redis configured but the connection failed; state is process-local",
+                ));
+            }
         }
     }
     tracing::info!(event = "storage_backend_memory");
