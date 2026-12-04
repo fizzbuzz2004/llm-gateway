@@ -1,4 +1,5 @@
 //! Fine-grained model access control: tiers plus glob deny/allow lists.
+use crate::providers::base::CanonicalRequest;
 use crate::tenants::TenantConfig;
 use crate::usage::{infer_provider, resolve_rate};
 use serde_json::{json, Value};
@@ -121,8 +122,13 @@ impl ModelAccessController {
     /// Evaluate RBAC rules for a tenant/model pair; denies always win.
     pub fn evaluate(tenant: &TenantConfig, model: &str) -> AccessDecision {
         let tier = resolve_tier(model);
+        // `provider/model` pins are matched against the bare model too, so an
+        // existing `gpt-4o*` rule keeps working when a client pins the provider.
+        let pinned = CanonicalRequest::split_model(model);
+        let (pin, bare) = pinned;
+        let deny_patterns = |candidate: &str| tenant.is_denied(candidate);
 
-        if tenant.is_denied(model) {
+        if deny_patterns(model) || (bare != model && deny_patterns(bare)) {
             return AccessDecision::deny(
                 format!("Model '{model}' is explicitly denied for this tenant."),
                 tier,
@@ -130,7 +136,7 @@ impl ModelAccessController {
             );
         }
 
-        if !tenant.model_allowed(model) {
+        if !tenant.model_allowed(model) && !(bare != model && tenant.model_allowed(bare)) {
             return AccessDecision::deny(
                 format!(
                     "Tenant '{}' is not allowed to use model '{model}'.",
@@ -166,7 +172,12 @@ impl ModelAccessController {
             );
         }
 
-        let provider = infer_provider(model);
+        // An explicit pin names the provider: fall back to inference only for
+        // bare model ids, which is what least-privilege rules are written for.
+        let provider = match pin {
+            Some(provider) => provider.to_string(),
+            None => infer_provider(model),
+        };
         if !tenant.allowed_providers.is_empty()
             && !tenant.allowed_providers.iter().any(|p| p == &provider)
         {
@@ -275,6 +286,67 @@ mod tests {
         assert_eq!(
             ModelAccessController::evaluate(&providers, "gpt-4o").rule,
             "provider_allow_list"
+        );
+    }
+
+    #[test]
+    fn pinned_models_are_matched_against_the_bare_id() {
+        let allow = tenant(json!({
+            "id": "acme", "key_hash": crate::tenants::hash_api_key("k"),
+            "allowed_models": ["gpt-4o*", "claude-*"],
+        }));
+        // A pin must inherit the bare-model rule, not bypass it.
+        let pinned = ModelAccessController::evaluate(&allow, "openai/gpt-4o");
+        assert!(pinned.allowed, "pin denied by allow_list: {pinned:?}");
+        assert_eq!(pinned.rule, "allowed");
+        assert_eq!(pinned.tier, Some(ModelTier::Premium));
+        assert!(
+            ModelAccessController::evaluate(&allow, "anthropic/claude-3-5-sonnet").allowed,
+            "pinned anthropic model denied"
+        );
+
+        // It must not be a wildcard: a disallowed pin stays disallowed.
+        assert_eq!(
+            ModelAccessController::evaluate(&allow, "gemini/gemini-2.0-flash").rule,
+            "allow_list"
+        );
+    }
+
+    #[test]
+    fn pinned_models_cannot_bypass_deny_lists_or_tiers() {
+        let deny = tenant(json!({
+            "id": "junior", "key_hash": crate::tenants::hash_api_key("k"),
+            "denied_models": ["claude-opus-*"],
+        }));
+        assert_eq!(
+            ModelAccessController::evaluate(&deny, "anthropic/claude-opus-4").rule,
+            "deny_list"
+        );
+
+        let ceiling = tenant(json!({
+            "id": "junior", "key_hash": crate::tenants::hash_api_key("k"),
+            "max_model_tier": "cheap",
+        }));
+        let decision = ModelAccessController::evaluate(&ceiling, "openai/gpt-4o");
+        assert_eq!(decision.rule, "tier_ceiling");
+        assert_eq!(decision.tier, Some(ModelTier::Premium));
+    }
+
+    #[test]
+    fn pinned_prefix_decides_the_provider_rule() {
+        let tenant = tenant(json!({
+            "id": "g", "key_hash": crate::tenants::hash_api_key("k"),
+            "allowed_providers": ["anthropic"],
+        }));
+        // The pin names the provider, so gpt-4o over the Anthropic route is
+        // judged as Anthropic traffic rather than inferred as OpenAI.
+        assert_eq!(
+            ModelAccessController::evaluate(&tenant, "openai/gpt-4o").rule,
+            "provider_allow_list"
+        );
+        assert!(
+            ModelAccessController::evaluate(&tenant, "anthropic/gpt-4o").allowed,
+            "the pin should select the allowed provider"
         );
     }
 

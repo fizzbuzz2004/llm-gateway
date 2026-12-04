@@ -45,6 +45,75 @@ fn flatten_blocks(content: &Value) -> String {
     }
 }
 
+/// Convert OpenAI content (text + `image_url` parts) into Gemini `parts`.
+///
+/// Data URLs become `inlineData`; plain URLs become `fileData`. Unknown parts
+/// are dropped rather than forwarded as invalid Gemini payloads.
+fn openai_parts(content: &Value) -> Vec<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    match content {
+        Value::String(text) => {
+            if !text.is_empty() {
+                parts.push(json!({"text": text}));
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                match item.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                            if !text.is_empty() {
+                                parts.push(json!({"text": text}));
+                            }
+                        }
+                    }
+                    Some("image_url") => {
+                        let url = item
+                            .get("image_url")
+                            .and_then(|image| image.get("url").or(Some(image)))
+                            .and_then(|url| url.as_str());
+                        if let Some(url) = url {
+                            if let Some(rest) = url.strip_prefix("data:") {
+                                if let Some((meta, data)) = rest.split_once(',') {
+                                    let mime = meta.split(';').next().unwrap_or("image/png");
+                                    parts.push(json!({
+                                        "inlineData": {"mimeType": mime, "data": data}
+                                    }));
+                                }
+                            } else {
+                                parts.push(json!({
+                                    "fileData": {"mimeType": "image/jpeg", "fileUri": url}
+                                }));
+                            }
+                        }
+                    }
+                    // A raw Anthropic-style image block is converted too.
+                    Some("image") => {
+                        if let Some(source) = item.get("source") {
+                            let mime = source
+                                .get("media_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("image/png");
+                            if let Some(data) = source.get("data").and_then(|v| v.as_str()) {
+                                parts.push(json!({
+                                    "inlineData": {"mimeType": mime, "data": data}
+                                }));
+                            } else if let Some(url) = source.get("url").and_then(|v| v.as_str()) {
+                                parts.push(json!({
+                                    "fileData": {"mimeType": mime, "fileUri": url}
+                                }));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    parts
+}
+
 fn map_finish(reason: Option<&str>) -> Option<String> {
     let reason = reason?;
     let mapped = match reason {
@@ -104,14 +173,50 @@ impl ProviderAdapter for GeminiAdapter {
             };
             let role = map.get("role").and_then(|v| v.as_str()).unwrap_or("");
             let content = map.get("content").cloned().unwrap_or_else(|| json!(""));
-            let text = flatten_blocks(&content);
             if role == "system" {
-                system_parts.push(text);
+                system_parts.push(flatten_blocks(&content));
                 continue;
+            }
+            if role == "tool" {
+                // Gemini represents a tool result as a `functionResponse` part.
+                let mut response = json!({"name": "tool"});
+                let raw = match &content {
+                    Value::String(text) => text.clone(),
+                    other => flatten_blocks(other),
+                };
+                if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&raw) {
+                    response["response"] = Value::Object(parsed);
+                } else {
+                    response["response"] = json!({"result": raw});
+                }
+                contents.push(json!({"role": "user", "parts": [{
+                    "functionResponse": response
+                }]}));
+                continue;
+            }
+            let mut parts = openai_parts(&content);
+            if let Some(Value::Array(calls)) = map.get("tool_calls") {
+                for call in calls {
+                    let function = call.get("function").cloned().unwrap_or(Value::Null);
+                    let arguments = function
+                        .get("arguments")
+                        .and_then(|v| v.as_str())
+                        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        .unwrap_or_else(|| json!({}));
+                    parts.push(json!({
+                        "functionCall": {
+                            "name": function.get("name").cloned().unwrap_or(Value::Null),
+                            "args": arguments,
+                        }
+                    }));
+                }
+            }
+            if parts.is_empty() {
+                parts.push(json!({"text": ""}));
             }
             contents.push(json!({
                 "role": if role == "assistant" { "model" } else { "user" },
-                "parts": [{"text": text}],
+                "parts": parts,
             }));
         }
         if let Some(Value::String(system)) = payload.get("system") {
@@ -159,6 +264,29 @@ impl ProviderAdapter for GeminiAdapter {
         if !generation.is_empty() {
             out.insert("generationConfig".into(), Value::Object(generation));
         }
+        if let Some(Value::Array(tools)) = payload.get("tools").filter(|v| v.is_array()) {
+            let declarations: Vec<Value> = tools
+                .iter()
+                .filter_map(|tool| {
+                    let function = tool.get("function").or(Some(tool))?;
+                    let name = function.get("name").and_then(|v| v.as_str())?;
+                    Some(json!({
+                        "name": name,
+                        "description": function.get("description").cloned().unwrap_or(Value::Null),
+                        "parameters": function
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    }))
+                })
+                .collect();
+            if !declarations.is_empty() {
+                out.insert(
+                    "tools".into(),
+                    json!([{"functionDeclarations": declarations}]),
+                );
+            }
+        }
         Value::Object(out)
     }
 
@@ -180,6 +308,7 @@ impl ProviderAdapter for GeminiAdapter {
         let usage = normalise_usage(body.get("usageMetadata"));
         let mut text = String::new();
         let mut finish: Option<String> = None;
+        let mut tool_calls: Vec<Value> = Vec::new();
         if let Some(Value::Object(candidate)) = body
             .get("candidates")
             .and_then(|v| v.as_array())
@@ -187,6 +316,31 @@ impl ProviderAdapter for GeminiAdapter {
         {
             finish = map_finish(text_field(candidate, "finishReason"));
             text = flatten_parts(candidate.get("content").and_then(|c| c.get("parts")));
+            if let Some(Value::Array(parts)) = candidate.get("content").and_then(|c| c.get("parts"))
+            {
+                for part in parts {
+                    if let Some(call) = part.get("functionCall") {
+                        tool_calls.push(json!({
+                            "id": call
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|name| format!("call_{name}"))
+                                .unwrap_or_else(|| "call_0".into()),
+                            "type": "function",
+                            "function": {
+                                "name": call.get("name").cloned().unwrap_or(Value::Null),
+                                "arguments": call
+                                    .get("args")
+                                    .map(|args| args.to_string())
+                                    .unwrap_or_else(|| "{}".into()),
+                            }
+                        }));
+                    }
+                }
+            }
+            if !tool_calls.is_empty() {
+                finish = Some("tool_calls".into());
+            }
         }
         let body_model = body
             .get("modelVersion")
@@ -200,7 +354,11 @@ impl ProviderAdapter for GeminiAdapter {
             "provider": self.name(),
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
+                "message": {
+                    "role": "assistant",
+                    "content": text,
+                    "tool_calls": tool_calls,
+                },
                 "finish_reason": finish,
             }],
             "usage": {

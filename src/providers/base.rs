@@ -5,7 +5,7 @@
 //! gateway-native SSE frames: `delta`, `usage`, `error`, then `[DONE]`.
 use crate::sse::SseEvent;
 use crate::usage::Usage;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 /// Validated, PII-scrubbed request handed to a provider adapter.
@@ -96,6 +96,11 @@ pub struct StreamOutcome {
     pub finish_reason: Option<String>,
     pub content_parts: Vec<String>,
     pub frames: i64,
+    /// Tool currently being streamed (Anthropic `tool_use`, OpenAI fragments).
+    pub tool_name: Option<String>,
+    pub tool_id: Option<String>,
+    /// Accumulated JSON arguments for the current tool call.
+    pub tool_input: String,
 }
 
 impl StreamOutcome {
@@ -115,6 +120,149 @@ impl StreamOutcome {
     pub fn text(&self) -> String {
         self.content_parts.concat()
     }
+
+    /// The streamed tool call as an OpenAI `tool_calls` entry, if one started.
+    ///
+    /// Arguments are forwarded as the upstream's JSON string so downstream
+    /// clients receive what they expect; a malformed fragment yields `{}`.
+    pub fn tool_call(&self) -> Option<Value> {
+        let name = self.tool_name.as_ref()?;
+        let arguments = if self.tool_input.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            match serde_json::from_str::<Value>(&self.tool_input) {
+                Ok(value) => value.to_string(),
+                Err(_) => return None,
+            }
+        };
+        Some(json!({
+            "index": 0,
+            "id": self.tool_id.clone().unwrap_or_default(),
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        }))
+    }
+
+    /// Reset the tool accumulator before another block starts.
+    pub fn clear_tool(&mut self) {
+        self.tool_name = None;
+        self.tool_id = None;
+        self.tool_input.clear();
+    }
+}
+
+/// Map an OpenAI `image_url` block to Anthropic's image source.
+///
+/// Data URLs become base64 `image` sources; plain URLs use `url` sources.
+/// Anything unrecognised is dropped rather than forwarded broken.
+fn openai_image_to_anthropic(block: &Value) -> Option<Value> {
+    let url = block
+        .get("image_url")
+        .and_then(|image| image.get("url").or(Some(image)))
+        .and_then(|url| url.as_str())?;
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',')?;
+        let media_type = meta.split(';').next().unwrap_or("image/png");
+        return Some(json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": media_type, "data": data}
+        }));
+    }
+    Some(json!({
+        "type": "image",
+        "source": {"type": "url", "url": url}
+    }))
+}
+
+/// Translate an OpenAI message into Anthropic content blocks.
+///
+/// Handles text, `image_url` parts, assistant `tool_calls` (parallel included)
+/// and the assistant text that accompanies a tool call in the same turn.
+pub fn openai_content_to_anthropic(content: &Value, tool_calls: Option<&Value>) -> Value {
+    let mut blocks: Vec<Value> = Vec::new();
+    match content {
+        Value::String(text) if !text.is_empty() => {
+            blocks.push(json!({"type": "text", "text": text}));
+        }
+        Value::Array(parts) => {
+            for part in parts {
+                match part.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {
+                        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                            if !text.is_empty() {
+                                blocks.push(json!({"type": "text", "text": text}));
+                            }
+                        }
+                    }
+                    Some("image_url") => {
+                        if let Some(image) = openai_image_to_anthropic(part) {
+                            blocks.push(image);
+                        }
+                    }
+                    // Already-Anthropic blocks pass through untouched.
+                    Some(_) if part.get("source").is_some() => blocks.push(part.clone()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(Value::Array(calls)) = tool_calls {
+        for call in calls {
+            let function = call.get("function").cloned().unwrap_or(Value::Null);
+            let arguments = function
+                .get("arguments")
+                .and_then(|v| v.as_str())
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .unwrap_or_else(|| json!({}));
+            blocks.push(json!({
+                "type": "tool_use",
+                "id": call.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": function.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                "input": arguments,
+            }));
+        }
+    }
+    if blocks.is_empty() {
+        json!("")
+    } else {
+        Value::Array(blocks)
+    }
+}
+
+/// Normalise an Anthropic assistant message (text + `tool_use`) to OpenAI shape.
+pub fn anthropic_message_to_openai(content: &Value) -> (String, Vec<Value>) {
+    let mut text = String::new();
+    let mut calls: Vec<Value> = Vec::new();
+    let blocks = match content {
+        Value::Array(blocks) => blocks.clone(),
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        _ => Vec::new(),
+    };
+    for block in blocks {
+        match block.get("type").and_then(|v| v.as_str()) {
+            Some("text") => {
+                if let Some(part) = block.get("text").and_then(|v| v.as_str()) {
+                    text.push_str(part);
+                }
+            }
+            Some("tool_use") => {
+                calls.push(json!({
+                    "id": block.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "function",
+                    "function": {
+                        "name": block.get("name").cloned().unwrap_or(Value::Null),
+                        "arguments": block
+                            .get("input")
+                            .map(|input| input.to_string())
+                            .unwrap_or_else(|| "{}".into()),
+                    }
+                }));
+            }
+            _ => {}
+        }
+    }
+    (text, calls)
 }
 
 /// Raised by adapters for upstream protocol/HTTP problems.

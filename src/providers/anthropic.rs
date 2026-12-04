@@ -3,8 +3,8 @@
 //! Clients speak OpenAI chat-completions; this adapter translates both ways so a
 //! single client SDK works across providers.
 use super::base::{
-    field, normalise_usage, text_field, CanonicalRequest, ProviderAdapter, ProviderError,
-    ProviderResponse, StreamOutcome,
+    anthropic_message_to_openai, field, normalise_usage, openai_content_to_anthropic, text_field,
+    CanonicalRequest, ProviderAdapter, ProviderError, ProviderResponse, StreamOutcome,
 };
 use crate::usage::Usage;
 use serde_json::{json, Map, Value};
@@ -80,20 +80,47 @@ impl ProviderAdapter for AnthropicAdapter {
                 continue;
             }
             if role == "tool" {
-                // Anthropic requires tool results inside a user turn.
+                // Anthropic requires tool results inside a user turn; a run of
+                // consecutive tool results is merged into one user message.
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": map.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or(""),
+                    "content": flatten_content(&content),
+                });
+                if let Some(Value::Object(last)) = converted.last_mut() {
+                    if last.get("role").and_then(|v| v.as_str()) == Some("user")
+                        && last
+                            .get("content")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|blocks| {
+                                blocks.iter().all(|block| {
+                                    block.get("type").and_then(|v| v.as_str())
+                                        == Some("tool_result")
+                                })
+                            })
+                    {
+                        if let Some(Value::Array(blocks)) = last.get_mut("content") {
+                            blocks.push(block);
+                            continue;
+                        }
+                    }
+                }
+                converted.push(json!({"role": "user", "content": [block]}));
+                continue;
+            }
+            // A plain user string needs no conversion (and keeps the wire
+            // shape simple); parts, images and tool_calls become blocks.
+            if content.is_string() && !map.contains_key("tool_calls") {
                 converted.push(json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": map.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or(""),
-                        "content": flatten_content(&content),
-                    }]
+                    "role": if role == "assistant" { "assistant" } else { "user" },
+                    "content": content,
                 }));
                 continue;
             }
+            let blocks = openai_content_to_anthropic(&content, map.get("tool_calls"));
             converted.push(json!({
                 "role": if role == "assistant" { "assistant" } else { "user" },
-                "content": content,
+                "content": blocks,
             }));
         }
 
@@ -158,6 +185,40 @@ impl ProviderAdapter for AnthropicAdapter {
                 out.insert("top_p".into(), top_p.clone());
             }
         }
+        if let Some(Value::Array(tools)) = payload.get("tools").filter(|v| v.is_array()) {
+            let converted_tools: Vec<Value> = tools
+                .iter()
+                .filter_map(|tool| {
+                    let function = tool.get("function").or(Some(tool))?;
+                    let name = function.get("name").and_then(|v| v.as_str())?;
+                    Some(json!({
+                        "name": name,
+                        "description": function.get("description").cloned().unwrap_or(Value::Null),
+                        "input_schema": function
+                            .get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    }))
+                })
+                .collect();
+            if !converted_tools.is_empty() {
+                out.insert("tools".into(), Value::Array(converted_tools));
+                if let Some(choice) = payload.get("tool_choice") {
+                    let mapped = match choice {
+                        Value::String(text) if text == "auto" => json!({"type": "auto"}),
+                        Value::String(text) if text == "required" => json!({"type": "any"}),
+                        Value::String(text) if text == "none" => json!({"type": "auto"}),
+                        Value::Object(map) => map
+                            .get("function")
+                            .and_then(|function| function.get("name"))
+                            .map(|name| json!({"type": "tool", "name": name}))
+                            .unwrap_or_else(|| json!({"type": "auto"})),
+                        _ => json!({"type": "auto"}),
+                    };
+                    out.insert("tool_choice".into(), mapped);
+                }
+            }
+        }
         if request.stream {
             out.insert("stream".into(), Value::Bool(true));
         }
@@ -198,6 +259,17 @@ impl ProviderAdapter for AnthropicAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or(model)
             .to_string();
+        let (tool_text, tool_calls) = body
+            .get("content")
+            .map(anthropic_message_to_openai)
+            .unwrap_or_default();
+        let mut message = json!({"role": "assistant", "content": content});
+        if !tool_text.is_empty() {
+            message["content"] = Value::String(tool_text);
+        }
+        if !tool_calls.is_empty() {
+            message["tool_calls"] = Value::Array(tool_calls);
+        }
         let normalised = json!({
             "id": body.get("id").cloned().unwrap_or(Value::Null),
             "object": "chat.completion",
@@ -206,7 +278,7 @@ impl ProviderAdapter for AnthropicAdapter {
             "provider": self.name(),
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": content},
+                "message": message,
                 "finish_reason": reverse_stop(body.get("stop_reason").and_then(|v| v.as_str())),
             }],
             "usage": {
@@ -260,15 +332,47 @@ impl ProviderAdapter for AnthropicAdapter {
                 }
                 Ok(None)
             }
-            "content_block_delta" => {
-                let text = field(data, "delta")
-                    .filter(|delta| text_field(delta, "type") == Some("text_delta"))
-                    .and_then(|delta| text_field(delta, "text"))
-                    .map(str::to_string);
-                if let Some(text) = &text {
-                    outcome.add_text(text);
+            "content_block_start" => {
+                // A tool_use block carries its id and name; the arguments arrive
+                // as input_json_delta fragments and are joined by the caller.
+                if let Some(block) = field(data, "content_block") {
+                    if text_field(block, "type") == Some("tool_use") {
+                        outcome.tool_name = Some(
+                            block
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                        outcome.tool_id =
+                            block.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                        outcome.tool_input.clear();
+                    }
                 }
-                Ok(text)
+                Ok(None)
+            }
+            "content_block_delta" => {
+                let delta = field(data, "delta");
+                match delta.and_then(|delta| text_field(delta, "type")) {
+                    Some("text_delta") => {
+                        let text = delta
+                            .and_then(|delta| text_field(delta, "text"))
+                            .map(str::to_string);
+                        if let Some(text) = &text {
+                            outcome.add_text(text);
+                        }
+                        Ok(text)
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(fragment) =
+                            delta.and_then(|delta| text_field(delta, "partial_json"))
+                        {
+                            outcome.tool_input.push_str(fragment);
+                        }
+                        Ok(None)
+                    }
+                    _ => Ok(None),
+                }
             }
             "message_delta" => {
                 if let Some(delta) = field(data, "delta") {

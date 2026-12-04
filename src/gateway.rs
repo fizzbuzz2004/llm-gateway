@@ -1306,6 +1306,26 @@ impl GatewayService {
             state.metrics
                 .observe_upstream(&provider, &context.model, started.elapsed().as_secs_f64());
 
+            // A streamed tool call is delivered as one OpenAI `tool_calls`
+            // delta just before the terminal chunk, then `finish_reason` is
+            // `tool_calls` so clients actually execute it.
+            if let Some(call) = outcome.tool_call() {
+                yield semantic_frame(
+                    json!({
+                        "object": "chat.completion.chunk",
+                        "model": context.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"tool_calls": [call]},
+                            "finish_reason": null,
+                        }],
+                    }),
+                    "delta",
+                );
+                if outcome.finish_reason.as_deref() != Some("tool_calls") {
+                    outcome.finish_reason = Some("tool_calls".into());
+                }
+            }
             yield semantic_frame(
                 json!({
                     "object": "chat.completion.chunk",

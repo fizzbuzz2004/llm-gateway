@@ -14,7 +14,7 @@ pub use embeddings::MockEmbeddings;
 pub use llm_gateway::testkit::{
     ACME_KEY as ACME, GLOBEX_KEY as GLOBEX, JUNIOR_KEY as JUNIOR, TINY_KEY as TINY,
 };
-pub use upstream::MockUpstream;
+pub use upstream::{forwarded_messages, MockUpstream};
 
 use llm_gateway::testkit::Harness;
 use std::sync::Arc;
