@@ -1,12 +1,7 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
+# Rust build output
+/target/
+# Local, machine-specific build config (kept out of git)
+.cargo/config.toml
 
 # Test artefacts
 test-results/

@@ -5,9 +5,8 @@ providers (OpenAI, Anthropic, Gemini). It centralises authentication, quotas,
 GDPR/DSGVO PII redaction, guardrails, caching, cost accounting and full
 observability so individual applications do not each have to.
 
-**v2.0** adds Prometheus/OpenTelemetry observability, semantic caching, LLM
-guardrails, fine-grained model RBAC, external secret managers and SIEM audit
-export, with distributed rate limiting for horizontal scaling.
+Written in Rust (axum + tokio) as a single statically-typed service: one binary,
+one container, no runtime interpreter.
 
 ```
                     ┌──────────────────────────────────────────────┐
@@ -19,13 +18,10 @@ client ──API key──▶ │  auth → rate limit → concurrency → RBAC 
                                    │
               ┌────────────────────┼────────────────────┐
               ▼                    ▼                    ▼
-           OpenAI            Anthropic              Gemini
-                                   │
-                          Redis (budgets, rate
-                          limits, cache, in-flight)
+           OpenAI            Anthropic              Gemini        Redis
 ```
 
-## Feature summary
+## Capabilities
 
 | Area | Capability |
 | --- | --- |
@@ -38,7 +34,7 @@ client ──API key──▶ │  auth → rate limit → concurrency → RBAC 
 | **PII / DSGVO** | Emails, phones, IBANs (MOD-97), cards (Luhn), SSNs, IPs, secrets; redact/mask/pseudonymise |
 | **Semantic cache** | Exact hash always; vector similarity only for deterministic (`temperature ≤ 0.2`) requests |
 | **Streaming** | SSE proxy with normalised frames, TTFT metrics, no buffering |
-| **Observability** | Prometheus `/metrics`, OTel traces, rolling p50/p95/p99 |
+| **Observability** | Prometheus `/metrics`, OTLP traces, rolling p50/p95/p99 |
 | **Secrets** | Env, HashiCorp Vault KV v2, AWS Secrets Manager; cached with TTL, fail-closed option |
 | **Audit** | Structured JSON stdout + batched export to HTTP/Splunk/Datadog/S3/file |
 | **Resilience** | Per-tenant circuit breakers, retries with backoff, provider fallback |
@@ -51,7 +47,8 @@ cp .env.example .env      # set GATEWAY_PII_SALT and your provider keys
 docker compose up --build
 ```
 
-Gateway on <http://localhost:8080>, docs at `/docs`, metrics at `/metrics`.
+The gateway listens on <http://localhost:8080>, with metrics at `/metrics` and
+health probes at `/healthz` and `/readyz`.
 
 Three demo tenants ship in `config/tenants.yaml` (**replace before real use**):
 
@@ -64,6 +61,7 @@ Three demo tenants ship in `config/tenants.yaml` (**replace before real use**):
 ### First request
 
 ```bash
+KEY=acme_rxA2hAPsCJi2uO-X5cP1V2EJbk3QtXaRiam3fBF8Mjw
 curl -s http://localhost:8080/v1/chat/completions \
   -H "X-Gateway-API-Key: $KEY" -H "Content-Type: application/json" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Email jane@acme.de and say hi"}]}' | jq
@@ -72,7 +70,7 @@ curl -s http://localhost:8080/v1/chat/completions \
 The upstream sees `Email [EMAIL_1] and say hi`; the response carries a `gateway`
 block with provider, redactions, cache outcome, cost, latency and trace id.
 
-## v2.0 features in depth
+## Features in depth
 
 ### 1. Observability
 
@@ -83,6 +81,7 @@ block with provider, redactions, cache outcome, cost, latency and trace id.
 | `gateway_requests_total` | counter | tenant, model, provider, stream, status |
 | `gateway_request_duration_seconds` | histogram | tenant, model, stream, cache |
 | `gateway_time_to_first_token_seconds` | histogram | tenant, provider |
+| `gateway_upstream_duration_seconds` | histogram | tenant, provider |
 | `gateway_errors_total` | counter | tenant, code |
 | `gateway_active_streams` | gauge | tenant |
 | `gateway_inflight_requests` | gauge | tenant |
@@ -92,7 +91,9 @@ block with provider, redactions, cache outcome, cost, latency and trace id.
 | `gateway_cache_operations_total` | counter | kind, result |
 | `gateway_guardrail_blocks_total` | counter | tenant, category, action |
 | `gateway_pii_redactions_total` | counter | tenant, category |
+| `gateway_rate_limit_rejections_total` / `gateway_budget_rejections_total` | counter | tenant |
 | `gateway_circuit_breaker_state` | gauge | tenant, provider (0/1/2) |
+| `gateway_secret_resolutions_total` | counter | backend, result |
 | `gateway_siem_exported_total` / `_dropped_total` | counter | sink |
 
 Percentiles come from histogram buckets — safe to aggregate across replicas:
@@ -107,8 +108,8 @@ p50/p95/p99 per tenant.
 
 **Tracing** — set `GATEWAY_OTEL_ENDPOINT` to an OTLP HTTP endpoint. Spans:
 `gateway.upstream` → `gateway.provider_attempt`, carrying `llm.model` and
-`llm.provider`. Prompt and completion text are never recorded. A local collector
-is available via `docker compose --profile observability up`.
+`llm.provider`. Prompt and completion text are never recorded.
+`config/otel-collector.yaml` is a ready-made collector config for local runs.
 
 ### 2. Semantic caching
 
@@ -131,8 +132,6 @@ Tenant defaults plus per-request overrides:
 
 Response metadata: `gateway.cache = {"hit": true, "kind": "hit"}`. Cached hits
 cost nothing and record zero new spend. Cache entries never cross tenants.
-Integration-verified: a paraphrase scored 0.944 similarity → hit; unrelated
-prompts → miss.
 
 ### 3. Guardrails
 
@@ -159,7 +158,7 @@ guardrails:
 
 Blocked requests return HTTP 422 `guardrail_blocked` with categories and rule
 names, and increment `gateway_guardrail_blocks_total`. This is a signal layer,
-not a safety oracle; the `GuardrailEngine` interface accepts custom detectors.
+not a safety oracle; the `GuardrailEngine` type accepts custom detectors.
 
 ### 4. Fine-grained model RBAC
 
@@ -220,9 +219,9 @@ request id, trace id, model, provider, status, latency, token counts, cost,
 streaming flag, cache hit, redactions, guardrail hits and tenant audit labels.
 **Payloads are never included.**
 
-A slow SIEM cannot harm the gateway: the buffer is bounded (10k records),
-batches flush on size or interval, failures back off exponentially, and drops are
-counted in `gateway_siem_dropped_total`.
+A slow SIEM cannot harm the gateway: the buffer is bounded, batches flush on size
+or interval, failures back off exponentially, and drops are counted in
+`gateway_siem_dropped_total`.
 
 ### 7. Horizontal scaling
 
@@ -235,8 +234,7 @@ docker compose up -d --scale gateway=3
 
 In-flight tracking uses a sorted set scored by start time; entries older than the
 timeout are pruned on every read, so a crashed replica cannot permanently consume
-capacity. Verified live: a cache entry written by replica A was served by
-replica B.
+capacity.
 
 ## Configuration reference
 
@@ -246,7 +244,8 @@ All settings use the `GATEWAY_` prefix and can be set via environment or `.env`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GATEWAY_ENVIRONMENT` | `development` | `production` disables `/docs` |
+| `GATEWAY_ENVIRONMENT` | `development` | Deployment label in logs and startup output |
+| `GATEWAY_HOST` / `GATEWAY_PORT` | `0.0.0.0` / `8080` | Listen address |
 | `GATEWAY_TENANTS_FILE` | `config/tenants.yaml` | Tenant catalogue |
 | `GATEWAY_REDIS_URL` | *unset* | Redis DSN; unset ⇒ in-memory (single process only) |
 | `GATEWAY_REDIS_PREFIX` | `llmgw` | Key namespace |
@@ -293,7 +292,7 @@ See sections 5 and 6 for the full variable list.
 ```yaml
 tenants:
   - id: acme-corp
-    key_hash: <sha256>                     # scripts/tenant_tool.py keygen acme
+    key_hash: <sha256>                     # cargo run --bin tenant-tool -- keygen acme
     allowed_models: ["gpt-4o*", "claude-*"]
     denied_models: ["o3*"]
     max_model_tier: premium
@@ -316,6 +315,13 @@ tenants:
     audit_labels: { compliance_scope: internal }
 ```
 
+Generate a key and its hash with the bundled tool:
+
+```bash
+cargo run --bin tenant-tool -- keygen acme
+cargo run --bin tenant-tool -- hash "$SOME_EXISTING_KEY"
+```
+
 ## Endpoints
 
 | Method | Path | Description |
@@ -328,6 +334,7 @@ tenants:
 | GET | `/healthz`, `/readyz` | Liveness / readiness |
 | GET | `/admin/tenants` | Inventory (admin key) |
 | GET | `/admin/breakers` | Circuit breaker states |
+| GET | `/admin/health/providers` | Provider health and breaker snapshot |
 | GET | `/admin/metrics/summary` | Rolling percentiles and subsystem stats |
 | GET | `/admin/rbac/matrix` | Effective model access per tenant |
 | GET | `/admin/cache/stats` | Cache configuration per tenant |
@@ -353,93 +360,56 @@ Codes: `unauthenticated`, `forbidden`, `model_not_allowed`, `rate_limited`,
 
 ## Development
 
-```bash
-uv sync
-uv run uvicorn app.main:app --reload --port 8080
-uv run pytest                    # 102 tests
-uv run ruff check . && uv run ruff format .
-```
-
-Tests are isolated from your local `.env` (`Settings(_env_file=None)`), so results
-do not depend on ambient configuration. Redis is optional locally.
-
-## Design notes and trade-offs
-
-- **Fail-closed governance.** PII redaction is deterministic regex + checksum
-  validation, not a model call: auditable, microseconds, and nothing leaves the
-  boundary. Consequence: unusual formats can slip through — extend via
-  `pii_policy_file`.
-- **Temperature-gated semantic cache.** Correctness beats hit rate: at high
-  temperature, identical prompts are *meant* to differ.
-- **Reserve-then-settle budgets.** Holding an estimate prevents concurrent
-  requests from collectively overspending; settling keeps recorded spend exact.
-- **Per-tenant breakers.** A revoked credential for one tenant must not take a
-  provider down for everybody.
-- **Bounded everything.** SIEM buffer, cache index, metrics cardinality and
-  in-flight sets are all capped so no tenant can degrade the gateway.
-- **No payloads in telemetry.** Metrics are labelled by tenant/model only; spans
-  and audit records exclude prompt and completion text.
-
-## Rust implementation (`rust/`)
-
-A full, idiomatic Rust port of the gateway lives in [`rust/`](rust/) — same pipeline,
-same endpoints, same error codes, same telemetry. It is a single statically-typed
-binary instead of a Python service, and it is the recommended runtime for
-latency-sensitive deployments.
+Requires a Rust toolchain of **1.89 or newer** (locked dependencies need it;
+the crate itself targets 1.80).
 
 ```bash
-cd rust
-cargo test                                   # 256 tests: unit + 5 integration suites
-cargo clippy --all-targets -- -D warnings    # zero warnings
-cargo build --release                        # target/release/llm-gateway
+cargo run --bin llm-gateway        # serve on :8080 (reads .env if present)
+cargo test                         # unit + integration suites
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo run --bin check-compose      # compose/Dockerfile validation, no daemon needed
 ```
 
-Run it with the same environment variables as the Python service:
+### Repository layout
 
-```bash
-GATEWAY_PII_SALT=dev-salt GATEWAY_TENANTS_FILE=../config/tenants.yaml \
-  ./target/release/llm-gateway            # listens on 0.0.0.0:8080
-```
-
-| Item | Notes |
+| Path | Contents |
 | --- | --- |
-| Entry points | `llm-gateway` (server), `tenant-tool` (`keygen [prefix]`, `hash <raw_key>`) |
-| Config | Identical `GATEWAY_*` variables and `tenants.yaml` schema |
-| Test suites | `test_auth`, `test_pii`, `test_proxy`, `test_v2_security_cache`, `test_v2_observability`, `test_packaging` |
-| Container | `rust/Dockerfile` — multi-stage (Rust 1.89 builder), runs as UID 10001; `rust/docker-compose.yml` adds Redis |
-| Image build | Context is `rust/`; `rust/config/tenants.yaml` is vendored from the repo root and checked for drift by `test_packaging` |
+| `src/` | Gateway library plus the `llm-gateway`, `tenant-tool` and `check-compose` binaries |
+| `src/gateway.rs` | Request lifecycle: prepare → cache → budget → provider → settle → audit |
+| `src/providers/` | OpenAI, Anthropic and Gemini adapters with SSE decoding |
+| `tests/` | Integration suites against a real mock upstream on an ephemeral port |
+| `config/` | Tenant catalogue and a sample OTel collector config |
+| `Dockerfile`, `docker-compose.yml` | Container build (root context) and local stack |
+| `scripts/publish_to_github.sh` | Optional private-repo publishing helper |
 
-Build the container from the crate directory — the build context is `rust/`, so
-the Dockerfile never reaches outside it:
+Integration tests spin up a real `hyper` mock upstream rather than an HTTP stub,
+so adapters, retries, the circuit breaker and SSE decoding are genuinely
+exercised. `tests/test_packaging.rs` keeps `docker-compose.yml`, the `Dockerfile`
+and `Settings::apply_env` in agreement; `check-compose` applies the same checks
+outside `cargo test`.
+
+### Container
 
 ```bash
-cd rust
-docker build -t llm-gateway-rust .
-docker compose up --build        # gateway + Redis; needs GATEWAY_PII_SALT in the env
+docker build -t llm-gateway .
+# or the full stack with Redis:
+docker compose up --build
 ```
 
-`rust/config/tenants.yaml` is a copy of the root `config/tenants.yaml`; update
-both together (the `test_packaging` suite fails if they drift). Every
-`GATEWAY_*` variable in `rust/docker-compose.yml` is read by `Settings::apply_env`
-— that contract is also covered by `test_packaging`, so a typo fails `cargo test`
-instead of being silently ignored. `rust/scripts/check_compose.py` re-checks the
-compose file (interpolation, `COPY` sources, env names) on machines without Docker.
+The image is a multi-stage build (Rust 1.89 builder, Debian slim runtime), runs as
+UID 10001, and copies `config/` so the container is self-contained.
 
-The Python service remains the reference implementation; both are kept behaviourally
-in sync, and the Rust crate carries its own `Cargo.lock` for reproducible builds.
+## Design notes
 
-## Production checklist
-
-- [ ] Replace every demo tenant key (`scripts/tenant_tool.py keygen`).
-- [ ] Set `GATEWAY_PII_SALT` and `GATEWAY_ADMIN_API_KEY` from a secret manager.
-- [ ] Point `GATEWAY_REDIS_URL` at a managed Redis with persistence.
-- [ ] Terminate TLS in front of the gateway.
-- [ ] Ship stdout JSON to your SIEM; alert on `circuit_opened` and
-      `gateway_siem_dropped_total > 0`.
-- [ ] Tune `GATEWAY_CACHE_SIMILARITY_THRESHOLD` against real traffic before
-      enabling semantic caching broadly.
-- [ ] Scale replicas horizontally — no sticky sessions required.
-
-## Licence
-
-MIT
+* **Reserve-then-settle budgets.** Spend is reserved before the upstream call and
+  reconciled afterwards, so concurrent requests cannot overspend; failed calls
+  release their reservation.
+* **Redaction by construction.** Audit records and spans are built from metadata
+  fields, never from prompt or completion text.
+* **Deterministic governance.** PII and guardrail detection use regex plus
+  checksum validators (Luhn, MOD-97) — no extra model call, no prompt leaving the
+  gateway for classification.
+* **Failing safe.** A cache error, SIEM error or breaker trip degrades
+  performance, never correctness: requests still flow or fail with a typed error
+  envelope.

@@ -5,25 +5,69 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --frozen
-      - name: Lint
-        run: uv run ruff check .
-      - name: Type check
-        run: uv run mypy app || true
+          # The locked dependency graph (uuid, icu_*) needs >= 1.89.
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Test
-        run: uv run pytest --junitxml=test-results/junit.xml
-      - name: Upload test report
+        run: cargo test
+
+      - name: Validate compose file and Dockerfile
+        # Stand-in for `docker compose config`; needs no daemon and runs the same
+        # checks as `tests/test_packaging.rs`.
+        run: cargo run --bin check-compose
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t llm-gateway:ci .
+
+      - name: Smoke test the container
+        run: |
+          docker run -d --name gw -p 8080:8080 \
+            -e GATEWAY_PII_SALT=ci-salt \
+            -e GATEWAY_ENVIRONMENT=test \
+            llm-gateway:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/readyz
+          curl -fsS http://127.0.0.1:8080/metrics > /dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/models)" = "401"
+
+      - name: Container logs
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: junit-report
-          path: test-results/junit.xml
+        run: docker logs gw || true

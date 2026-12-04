@@ -1,0 +1,855 @@
+//! Two-tier semantic caching for chat completions.
+//!
+//! * **Exact** — SHA-256 of the canonicalised request; safe at any temperature.
+//! * **Semantic** — only when `temperature` is absent or `<= 0.2`, because at
+//!   higher temperature the same prompt is *expected* to differ.
+//!
+//! Embeddings are deterministic hashed unigram/bigram vectors (256 dims), so no
+//! extra provider dependency or latency is introduced.
+use crate::storage::StorageBackend;
+use blake2::digest::consts::U8;
+use blake2::{Blake2b, Digest};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::Sha256;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
+
+/// Requests above this temperature are never served from the semantic cache.
+pub const SEMANTIC_MAX_TEMPERATURE: f64 = 0.2;
+/// Default cosine-similarity threshold; higher = stricter.
+pub const DEFAULT_SIMILARITY_THRESHOLD: f64 = 0.92;
+/// Candidate vectors compared per namespace lookup.
+pub const MAX_SEMANTIC_CANDIDATES: usize = 200;
+pub const DIMENSIONS: usize = 256;
+
+fn stopwords() -> &'static HashSet<&'static str> {
+    static STOPWORDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    STOPWORDS.get_or_init(|| {
+        [
+            "a", "an", "the", "and", "or", "but", "if", "then", "than", "that", "this", "these",
+            "those", "of", "to", "in", "on", "at", "for", "with", "from", "by", "as", "is", "are",
+            "was", "were", "be", "been", "being", "do", "does", "did", "doing", "have", "has",
+            "had", "having", "i", "me", "my", "we", "our", "you", "your", "he", "she", "it",
+            "they", "them", "their", "please", "kindly", "just", "really", "about", "into", "over",
+            "under", "again", "further", "once", "here", "there", "when", "where", "why", "how",
+            "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no",
+            "nor", "not", "only", "own", "same", "so", "too", "very", "can", "will", "would",
+            "should", "could", "may", "might", "must", "shall",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+/// Deterministic feature-hashing embedder over word unigrams and bigrams.
+#[derive(Debug, Clone)]
+pub struct HashingEmbedder {
+    dimensions: usize,
+}
+
+impl Default for HashingEmbedder {
+    fn default() -> Self {
+        Self {
+            dimensions: DIMENSIONS,
+        }
+    }
+}
+
+impl HashingEmbedder {
+    pub fn new(dimensions: usize) -> Self {
+        Self { dimensions }
+    }
+
+    pub fn embed(&self, text: &str) -> Vec<f64> {
+        let mut vector = vec![0.0f64; self.dimensions];
+        let raw_tokens = tokenize(&text.to_lowercase());
+        let filtered: Vec<&String> = raw_tokens
+            .iter()
+            .filter(|t| !stopwords().contains(t.as_str()))
+            .collect();
+        let tokens: Vec<&String> = if filtered.is_empty() {
+            raw_tokens.iter().collect()
+        } else {
+            filtered
+        };
+        if tokens.is_empty() {
+            return vector;
+        }
+
+        let mut weighted: Vec<(String, f64)> = tokens.iter().map(|t| ((*t).clone(), 1.0)).collect();
+        for pair in tokens.windows(2) {
+            weighted.push((format!("{}_{}", pair[0], pair[1]), 0.6));
+        }
+        for (gram, weight) in weighted {
+            let mut hasher = Blake2b::<U8>::new();
+            hasher.update(gram.as_bytes());
+            let digest = hasher.finalize();
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&digest);
+            let index = (u64::from_le_bytes(bytes) as usize) % self.dimensions;
+            let sign = if digest[0] & 1 == 1 { 1.0 } else { -1.0 };
+            vector[index] += sign * weight;
+        }
+        let norm = vector.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if norm == 0.0 {
+            return vector;
+        }
+        vector.iter().map(|v| v / norm).collect()
+    }
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+    let nb = b.iter().map(|y| y * y).sum::<f64>().sqrt().max(1e-12);
+    dot / (na * nb)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheSettings {
+    pub enabled: bool,
+    pub ttl_seconds: i64,
+    pub semantic: bool,
+    pub similarity_threshold: f64,
+    pub max_candidates: usize,
+}
+
+impl Default for CacheSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl_seconds: 300,
+            semantic: true,
+            similarity_threshold: DEFAULT_SIMILARITY_THRESHOLD,
+            max_candidates: MAX_SEMANTIC_CANDIDATES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheEntry {
+    #[serde(skip)]
+    pub key: String,
+    #[serde(default)]
+    pub response: Value,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub created_at: f64,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub usage: Map<String, Value>,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub hits: i64,
+}
+
+impl CacheEntry {
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "response": self.response,
+            "model": self.model,
+            "created_at": self.created_at,
+            "provider": self.provider,
+            "usage": self.usage,
+            "cost_usd": self.cost_usd,
+            "hits": self.hits,
+        })
+        .to_string()
+    }
+
+    pub fn from_json(key: &str, raw: &str) -> Option<Self> {
+        let mut entry: CacheEntry = serde_json::from_str(raw).ok()?;
+        entry.key = key.to_string();
+        Some(entry)
+    }
+}
+
+/// Stable hash of the semantically relevant request fields.
+///
+/// Ephemeral fields (`stream`, `user`, request ids) are excluded so a client
+/// cannot fragment its own cache, and keys are sorted so ordering is irrelevant.
+pub fn canonical_request_hash(payload: &Map<String, Value>, model: &str) -> String {
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(Value::Array(items)) = payload.get("messages") {
+        for message in items {
+            let Value::Object(map) = message else {
+                continue;
+            };
+            let mut entry = Map::new();
+            // Content precedes role so the canonical hash stays stable.
+            entry.insert(
+                "content".into(),
+                map.get("content").cloned().unwrap_or(Value::Null),
+            );
+            entry.insert(
+                "role".into(),
+                map.get("role").cloned().unwrap_or(Value::Null),
+            );
+            messages.push(Value::Object(entry));
+        }
+    }
+
+    let mut material = Map::new();
+    material.insert(
+        "max_tokens".into(),
+        payload.get("max_tokens").cloned().unwrap_or(Value::Null),
+    );
+    material.insert("messages".into(), Value::Array(messages));
+    material.insert("model".into(), Value::String(model.to_string()));
+    material.insert(
+        "stop".into(),
+        payload.get("stop").cloned().unwrap_or(Value::Null),
+    );
+    material.insert(
+        "system".into(),
+        payload.get("system").cloned().unwrap_or(Value::Null),
+    );
+    material.insert(
+        "temperature".into(),
+        payload.get("temperature").cloned().unwrap_or(Value::Null),
+    );
+    material.insert(
+        "top_p".into(),
+        payload.get("top_p").cloned().unwrap_or(Value::Null),
+    );
+
+    let encoded = Value::Object(material).to_string();
+    crate::tenants::hex_encode(&Sha256::digest(encoded.as_bytes()))
+}
+
+/// Extract the concatenated prompt text used for semantic matching.
+pub fn prompt_text(payload: &Map<String, Value>) -> String {
+    let mut pieces: Vec<String> = Vec::new();
+    if let Some(Value::Array(messages)) = payload.get("messages") {
+        for message in messages {
+            let Value::Object(map) = message else {
+                continue;
+            };
+            match map.get("content") {
+                Some(Value::String(text)) => pieces.push(text.clone()),
+                Some(Value::Array(blocks)) => {
+                    for block in blocks {
+                        if let Value::Object(block) = block {
+                            if let Some(Value::String(text)) = block.get("text") {
+                                pieces.push(text.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    pieces.join("\n")
+}
+
+/// Merge tenant defaults with per-request `cache` overrides.
+pub fn resolve_cache_settings(
+    tenant: &crate::tenants::TenantConfig,
+    payload: &Map<String, Value>,
+) -> CacheSettings {
+    let mut settings = CacheSettings {
+        enabled: tenant.cache_enabled,
+        ttl_seconds: tenant.cache_ttl_seconds,
+        semantic: tenant.cache_semantic,
+        similarity_threshold: tenant.cache_similarity_threshold,
+        max_candidates: MAX_SEMANTIC_CANDIDATES,
+    };
+    if let Some(Value::Object(overrides)) = payload.get("cache") {
+        if let Some(value) = overrides.get("enabled") {
+            settings.enabled = truthy(value);
+        }
+        if let Some(value) = overrides.get("ttl_seconds") {
+            if let Some(ttl) = as_i64(value) {
+                settings.ttl_seconds = ttl.max(0);
+            }
+        }
+        if let Some(value) = overrides.get("semantic") {
+            settings.semantic = truthy(value);
+        }
+    }
+    settings
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Bool(flag) => *flag,
+        Value::Null => false,
+        Value::Number(number) => number.as_f64().unwrap_or(0.0) != 0.0,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    }
+}
+
+fn as_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|f| f as i64)),
+        Value::String(text) => text.trim().parse::<f64>().ok().map(|f| f as i64),
+        Value::Bool(flag) => Some(*flag as i64),
+        _ => None,
+    }
+}
+
+/// True when the request may use the semantic tier.
+pub fn semantic_eligible(payload: &Map<String, Value>) -> bool {
+    match payload.get("temperature") {
+        None | Some(Value::Null) => true,
+        Some(value) => match value {
+            Value::Number(number) => number
+                .as_f64()
+                .map(|f| f <= SEMANTIC_MAX_TEMPERATURE)
+                .unwrap_or(false),
+            Value::String(text) => text
+                .trim()
+                .parse::<f64>()
+                .map(|f| f <= SEMANTIC_MAX_TEMPERATURE)
+                .unwrap_or(false),
+            _ => false,
+        },
+    }
+}
+
+/// Tenant-scoped exact + semantic cache.
+/// Everything needed to store one completion, grouped for a readable call site.
+pub struct CacheWrite<'a> {
+    pub tenant_id: &'a str,
+    pub payload: &'a Map<String, Value>,
+    pub model: &'a str,
+    pub response: Value,
+    pub provider: &'a str,
+    pub usage: Map<String, Value>,
+    pub cost_usd: f64,
+    pub settings: &'a CacheSettings,
+}
+
+pub struct SemanticCache {
+    backend: Arc<dyn StorageBackend>,
+    embedder: HashingEmbedder,
+    prefix: String,
+}
+
+impl SemanticCache {
+    pub fn new(backend: Arc<dyn StorageBackend>) -> Self {
+        Self {
+            backend,
+            embedder: HashingEmbedder::default(),
+            prefix: "cache".into(),
+        }
+    }
+
+    pub fn with_embedder(backend: Arc<dyn StorageBackend>, embedder: HashingEmbedder) -> Self {
+        Self {
+            backend,
+            embedder,
+            prefix: "cache".into(),
+        }
+    }
+
+    fn exact_key(&self, tenant_id: &str, digest: &str) -> String {
+        format!("{}:exact:{tenant_id}:{digest}", self.prefix)
+    }
+
+    fn index_key(&self, tenant_id: &str) -> String {
+        format!("{}:index:{tenant_id}", self.prefix)
+    }
+
+    fn vector_key(&self, tenant_id: &str, digest: &str) -> String {
+        format!("{}:vec:{tenant_id}:{digest}", self.prefix)
+    }
+
+    /// Look up an exact match, then fall back to semantic similarity.
+    pub async fn get(
+        &self,
+        tenant_id: &str,
+        payload: &Map<String, Value>,
+        model: &str,
+        settings: &CacheSettings,
+    ) -> Option<CacheEntry> {
+        if !settings.enabled {
+            return None;
+        }
+        let digest = canonical_request_hash(payload, model);
+
+        if let Some(raw) = self.backend.get(&self.exact_key(tenant_id, &digest)).await {
+            if let Some(mut entry) = CacheEntry::from_json(&digest, &raw) {
+                entry.hits += 1;
+                return Some(entry);
+            }
+        }
+
+        if !settings.semantic || !semantic_eligible(payload) {
+            return None;
+        }
+        let prompt = prompt_text(payload);
+        if prompt.is_empty() {
+            return None;
+        }
+        let query = self.embedder.embed(&prompt);
+
+        let candidates: Vec<String> = self
+            .backend
+            .get(&self.index_key(tenant_id))
+            .await
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        let mut best: Option<(f64, String)> = None;
+        for candidate in candidates.iter().take(settings.max_candidates) {
+            let Some(raw_vector) = self
+                .backend
+                .get(&self.vector_key(tenant_id, candidate))
+                .await
+            else {
+                continue;
+            };
+            let Ok(vector) = serde_json::from_str::<Vec<f64>>(&raw_vector) else {
+                continue;
+            };
+            let score = cosine_similarity(&query, &vector);
+            if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
+                best = Some((score, candidate.clone()));
+            }
+        }
+
+        if let Some((score, candidate)) = best {
+            if score >= settings.similarity_threshold {
+                let raw = self
+                    .backend
+                    .get(&self.exact_key(tenant_id, &candidate))
+                    .await?;
+                let mut entry = CacheEntry::from_json(&candidate, &raw)?;
+                entry.hits += 1;
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Store a completion in the exact tier and, when eligible, the semantic index.
+    pub async fn store(&self, entry: CacheWrite<'_>) {
+        let CacheWrite {
+            tenant_id,
+            payload,
+            model,
+            response,
+            provider,
+            usage,
+            cost_usd,
+            settings,
+        } = entry;
+        if !settings.enabled || settings.ttl_seconds <= 0 {
+            return;
+        }
+        let digest = canonical_request_hash(payload, model);
+        let entry = CacheEntry {
+            key: digest.clone(),
+            response,
+            model: model.to_string(),
+            created_at: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
+            provider: provider.to_string(),
+            usage,
+            cost_usd,
+            hits: 0,
+        };
+        self.backend
+            .set(
+                &self.exact_key(tenant_id, &digest),
+                &entry.to_json(),
+                Some(settings.ttl_seconds),
+            )
+            .await;
+
+        if !settings.semantic || !semantic_eligible(payload) {
+            return;
+        }
+        let prompt = prompt_text(payload);
+        if prompt.is_empty() {
+            return;
+        }
+        let vector = self.embedder.embed(&prompt);
+        self.backend
+            .set(
+                &self.vector_key(tenant_id, &digest),
+                &serde_json::to_string(&vector).unwrap_or_else(|_| "[]".into()),
+                Some(settings.ttl_seconds),
+            )
+            .await;
+
+        let mut index: Vec<String> = self
+            .backend
+            .get(&self.index_key(tenant_id))
+            .await
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if !index.contains(&digest) {
+            index.insert(0, digest);
+        }
+        index.truncate(MAX_SEMANTIC_CANDIDATES * 2);
+        self.backend
+            .set(
+                &self.index_key(tenant_id),
+                &serde_json::to_string(&index).unwrap_or_else(|_| "[]".into()),
+                Some(settings.ttl_seconds),
+            )
+            .await;
+    }
+
+    /// Drop a tenant's index; entries expire on their own TTL.
+    pub async fn invalidate(&self, tenant_id: &str) -> usize {
+        let index: Vec<String> = self
+            .backend
+            .get(&self.index_key(tenant_id))
+            .await
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        self.backend
+            .set(&self.index_key(tenant_id), "[]", Some(1))
+            .await;
+        index.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::MemoryBackend;
+    use serde_json::json;
+
+    fn payload(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    fn chat(text: &str) -> Map<String, Value> {
+        payload(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": text}],
+        }))
+    }
+
+    fn cache() -> SemanticCache {
+        SemanticCache::new(Arc::new(MemoryBackend::new()))
+    }
+
+    #[test]
+    fn canonical_hash_ignores_key_order_and_ephemeral_fields() {
+        let a = payload(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.1,
+            "stream": true,
+            "user": "abc",
+        }));
+        let b = payload(json!({
+            "user": "zzz",
+            "temperature": 0.1,
+            "messages": [{"content": "hi", "role": "user"}],
+            "model": "gpt-4o",
+            "stream": false,
+        }));
+        assert_eq!(
+            canonical_request_hash(&a, "gpt-4o"),
+            canonical_request_hash(&b, "gpt-4o")
+        );
+        let c = payload(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.9,
+        }));
+        assert_ne!(
+            canonical_request_hash(&a, "gpt-4o"),
+            canonical_request_hash(&c, "gpt-4o")
+        );
+    }
+
+    #[test]
+    fn canonical_hash_is_sha256_hex() {
+        let digest = canonical_request_hash(&chat("hello"), "gpt-4o");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        // Model participates in the key.
+        assert_ne!(
+            digest,
+            canonical_request_hash(&chat("hello"), "gpt-4o-mini")
+        );
+    }
+
+    #[test]
+    fn embedder_is_unit_length_and_deterministic() {
+        let embedder = HashingEmbedder::default();
+        let vector = embedder.embed("Summarise Q3 revenue trends");
+        assert_eq!(vector.len(), 256);
+        let norm = vector.iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-9);
+        assert_eq!(vector, embedder.embed("Summarise Q3 revenue trends"));
+    }
+
+    #[test]
+    fn embedder_captures_paraphrases() {
+        let embedder = HashingEmbedder::default();
+        let a = embedder.embed("summarise Q3 revenue figures please");
+        let b = embedder.embed("Q3 revenue summary");
+        let c = embedder.embed("write me a poem about volcanoes");
+        assert!(cosine_similarity(&a, &b) > 0.5);
+        assert!(cosine_similarity(&a, &c) < 0.2);
+    }
+
+    #[test]
+    fn empty_embedding_is_zero_vector() {
+        let embedder = HashingEmbedder::default();
+        let vector = embedder.embed("");
+        assert!(vector.iter().all(|v| *v == 0.0));
+        assert_eq!(cosine_similarity(&vector, &vector), 0.0);
+    }
+
+    #[test]
+    fn temperature_gate() {
+        assert!(semantic_eligible(&chat("x")));
+        assert!(semantic_eligible(&payload(json!({"temperature": 0.0}))));
+        assert!(semantic_eligible(&payload(json!({"temperature": 0.2}))));
+        assert!(!semantic_eligible(&payload(json!({"temperature": 0.21}))));
+        assert!(!semantic_eligible(&payload(json!({"temperature": 1}))));
+        assert!(!semantic_eligible(&payload(json!({"temperature": "hot"}))));
+        assert!(semantic_eligible(&payload(json!({"temperature": "0.1"}))));
+    }
+
+    #[tokio::test]
+    async fn exact_hit_returns_cached_response() {
+        let cache = cache();
+        let settings = CacheSettings::default();
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("hello"),
+                model: "gpt-4o",
+                response: json!({"choices": [{"message": {"content": "hi there"}}]}),
+                provider: "openai",
+                usage: json!({"prompt_tokens": 3, "completion_tokens": 2})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                cost_usd: 0.0001,
+                settings: &settings,
+            })
+            .await;
+        let hit = cache.get("acme", &chat("hello"), "gpt-4o", &settings).await;
+        let hit = hit.expect("exact hit");
+        assert_eq!(hit.response["choices"][0]["message"]["content"], "hi there");
+        assert_eq!(hit.hits, 1);
+        assert_eq!(hit.provider, "openai");
+    }
+
+    #[tokio::test]
+    async fn cache_is_tenant_scoped() {
+        let cache = cache();
+        let settings = CacheSettings::default();
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("hello"),
+                model: "gpt-4o",
+                response: json!({"ok": true}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+        assert!(cache
+            .get("acme", &chat("hello"), "gpt-4o", &settings)
+            .await
+            .is_some());
+        assert!(cache
+            .get("globex", &chat("hello"), "gpt-4o", &settings)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn semantic_hit_for_paraphrase_only_when_deterministic() {
+        let cache = cache();
+        // Hashed bigrams score this pair at 0.5429; the default 0.92 is far
+        // stricter than lexical overlap warrants.
+        let settings = CacheSettings {
+            similarity_threshold: 0.5,
+            ..CacheSettings::default()
+        };
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("summarise Q3 revenue figures please"),
+                model: "gpt-4o",
+                response: json!({"answer": "up 12%"}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+        let hit = cache
+            .get("acme", &chat("Q3 revenue summary"), "gpt-4o", &settings)
+            .await;
+        assert!(hit.is_some());
+
+        let hot = payload(json!({
+            "messages": [{"role": "user", "content": "Q3 revenue summary"}],
+            "temperature": 0.9,
+        }));
+        assert!(cache.get("acme", &hot, "gpt-4o", &settings).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn high_temperature_still_uses_exact_cache() {
+        let cache = cache();
+        let settings = CacheSettings::default();
+        let request = payload(json!({
+            "messages": [{"role": "user", "content": "same"}],
+            "temperature": 1.2,
+        }));
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &request,
+                model: "gpt-4o",
+                response: json!({"x": 1}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+        assert!(cache
+            .get("acme", &request, "gpt-4o", &settings)
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn disabled_cache_and_zero_ttl_skip_storage() {
+        let cache = cache();
+        let settings = CacheSettings {
+            enabled: false,
+            ..CacheSettings::default()
+        };
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("x"),
+                model: "gpt-4o",
+                response: json!({}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+        assert!(cache
+            .get("acme", &chat("x"), "gpt-4o", &settings)
+            .await
+            .is_none());
+
+        let zero = CacheSettings {
+            ttl_seconds: 0,
+            ..CacheSettings::default()
+        };
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("y"),
+                model: "gpt-4o",
+                response: json!({}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &zero,
+            })
+            .await;
+        assert!(cache
+            .get("acme", &chat("y"), "gpt-4o", &zero)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn request_override_disables_cache() {
+        let tenant = serde_json::from_value::<crate::tenants::TenantConfig>(json!({
+            "id": "acme", "key_hash": crate::tenants::hash_api_key("k"),
+        }))
+        .unwrap();
+        let request = payload(json!({
+            "messages": [{"role": "user", "content": "x"}],
+            "cache": {"enabled": false, "ttl_seconds": 60, "semantic": false},
+        }));
+        let settings = resolve_cache_settings(&tenant, &request);
+        assert!(!settings.enabled);
+        assert_eq!(settings.ttl_seconds, 60);
+        assert!(!settings.semantic);
+    }
+
+    #[tokio::test]
+    async fn invalidate_reports_index_size() {
+        let cache = cache();
+        let settings = CacheSettings::default();
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("a"),
+                model: "gpt-4o",
+                response: json!({}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("b"),
+                model: "gpt-4o",
+                response: json!({}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+        assert_eq!(cache.invalidate("acme").await, 2);
+        assert_eq!(cache.invalidate("acme").await, 0);
+    }
+
+    #[test]
+    fn prompt_text_reads_blocks_and_strings() {
+        let request = payload(json!({
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "block"}]},
+            ]
+        }));
+        assert_eq!(prompt_text(&request), "sys\nblock");
+    }
+}

@@ -1,0 +1,16 @@
+# Build context is the repository root. Only Cargo.toml/Cargo.lock, src/ and
+# config/ are copied into the image, so everything else is excluded to keep the
+# context small.
+target/
+tests/
+.env
+.env.*
+*.log
+.cargo/config.toml
+.git/
+.github/
+.gitignore
+scripts/
+README.md
+Dockerfile
+docker-compose.yml

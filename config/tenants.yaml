@@ -1,7 +1,7 @@
 # Tenant catalogue (development defaults).
 #
 # API keys are stored as SHA-256 digests only. Generate a new tenant with:
-#   uv run python scripts/tenant_tool.py keygen acme
+#   cargo run --bin tenant-tool -- keygen acme
 #
 # Demo keys (development only — replace before any real deployment):
 #   acme_rxA2hAPsCJi2uO-X5cP1V2EJbk3QtXaRiam3fBF8Mjw
