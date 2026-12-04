@@ -273,6 +273,27 @@ All settings use the `GATEWAY_` prefix and can be set via environment or `.env`.
 | `GATEWAY_CACHE_DEFAULT_TTL_SECONDS` | `300` | Entry TTL |
 | `GATEWAY_CACHE_SEMANTIC_ENABLED` | `true` | Enable similarity matching |
 | `GATEWAY_CACHE_SIMILARITY_THRESHOLD` | `0.92` | Cosine threshold (raise to be stricter) |
+| `GATEWAY_CACHE_EMBEDDING_BASE_URL` | *unset* | OpenAI-compatible endpoint base; unset ⇒ built-in 256-dim hashing embedder |
+| `GATEWAY_CACHE_EMBEDDING_API_KEY` | *unset* | Bearer token for that endpoint |
+| `GATEWAY_CACHE_EMBEDDING_MODEL` | `text-embedding-3-small` | Embedding model and vector-space namespace |
+| `GATEWAY_CACHE_EMBEDDING_DIMENSIONS` | `0` | Expected width; `0` accepts the upstream's own, non-zero is requested and strictly validated |
+| `GATEWAY_CACHE_EMBEDDING_TIMEOUT_SECONDS` | `5` | Per-embedding timeout before falling back to hashing |
+
+#### Dense embeddings and graceful fallback
+
+The semantic cache uses a zero-dependency 256-dimension unigram/bigram hashing
+embedder by default, so the gateway runs with no external services. Setting
+`GATEWAY_CACHE_EMBEDDING_BASE_URL` switches vector generation to an
+OpenAI-compatible `POST /v1/embeddings` call, which matches paraphrases that
+share no literal words.
+
+* Vectors are keyed by `<model>-d<dimensions>`, so dense and hashed spaces never
+  compare against each other and changing the model starts a fresh vector space.
+* A timeout, non-2xx response, malformed body or dimension mismatch is logged
+  (`embedding_provider_failed` / `embedding_provider_invalid`), counted in
+  `gateway_embedding_requests_total{result=…}`, and the lookup proceeds on the
+  hashing embedder. A cache miss is always preferable to a failed request.
+* Exact-match caching is untouched by any of this.
 
 ### Observability
 

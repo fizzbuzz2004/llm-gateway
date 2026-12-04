@@ -4,11 +4,13 @@
 //! and its own storage backend, so nothing leaks between tests.
 #![allow(dead_code, unused_imports)]
 pub mod client;
+pub mod embeddings;
 pub mod upstream;
 
 pub use client::{
     auth_headers, chat_payload, chat_with, chat_with_user, headers, merge, Client, Resp,
 };
+pub use embeddings::MockEmbeddings;
 pub use llm_gateway::testkit::{
     ACME_KEY as ACME, GLOBEX_KEY as GLOBEX, JUNIOR_KEY as JUNIOR, TINY_KEY as TINY,
 };

@@ -57,9 +57,10 @@ pub type EmbeddingError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// semantic lookups while leaving exact-match caching, thresholds, candidate
 /// limits and TTLs untouched.
 ///
-/// Implementations are called inline (cache hits are latency-sensitive), so
-/// they should embed locally or use a fast, already-warm client. Returning an
-/// error simply falls back to the built-in embedder; it never fails a request.
+/// Embedding is asynchronous because a remote provider is a network call on the
+/// request path. Returning an error simply falls back to the built-in embedder;
+/// it never fails a gateway request.
+#[async_trait::async_trait]
 pub trait EmbeddingProvider: Send + Sync {
     /// Stable identifier for the embedding space (for example a model name).
     ///
@@ -68,7 +69,175 @@ pub trait EmbeddingProvider: Send + Sync {
     fn namespace(&self) -> &str;
 
     /// Embed one prompt. The vector should be non-empty and finite.
-    fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError>;
+    async fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError>;
+}
+
+/// Embedding provider backed by an OpenAI-compatible `POST /v1/embeddings`.
+///
+/// Requests run on the gateway's runtime with a short dedicated timeout, so a
+/// slow embedding endpoint delays a cache lookup by at most
+/// `CACHE_EMBEDDING_TIMEOUT_SECONDS` before the built-in hashing space takes
+/// over. The HTTP client is built once and reused for pooling.
+pub struct HttpEmbeddingProvider {
+    client: reqwest::Client,
+    url: String,
+    api_key: Option<String>,
+    model: String,
+    dimensions: Option<usize>,
+    namespace: String,
+}
+
+/// Configuration for [`HttpEmbeddingProvider`].
+#[derive(Debug, Clone)]
+pub struct HttpEmbeddingConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    /// Expected vector length; `0` accepts whatever the upstream returns.
+    pub dimensions: usize,
+    pub timeout_seconds: f64,
+}
+
+impl HttpEmbeddingConfig {
+    /// Settings-derived configuration, or `None` when no endpoint is configured.
+    pub fn from_settings(settings: &crate::config::Settings) -> Option<Self> {
+        let base_url = settings.embedding_base_url.as_deref()?.trim();
+        if base_url.is_empty() {
+            return None;
+        }
+        Some(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: settings
+                .embedding_api_key
+                .clone()
+                .filter(|key| !key.trim().is_empty()),
+            model: if settings.embedding_model.trim().is_empty() {
+                "text-embedding-3-small".into()
+            } else {
+                settings.embedding_model.trim().to_string()
+            },
+            dimensions: settings.embedding_dimensions,
+            timeout_seconds: settings.embedding_timeout_seconds,
+        })
+    }
+}
+
+impl HttpEmbeddingProvider {
+    /// Build a provider. `dimensions` is requested upstream only when non-zero.
+    pub fn new(config: HttpEmbeddingConfig) -> Result<Self, EmbeddingError> {
+        let base_url = config.base_url.trim().trim_end_matches('/');
+        if base_url.is_empty() {
+            return Err("embedding base URL is empty".into());
+        }
+        if config.model.trim().is_empty() {
+            return Err("embedding model is empty".into());
+        }
+        let timeout = if config.timeout_seconds > 0.0 && config.timeout_seconds.is_finite() {
+            std::time::Duration::from_secs_f64(config.timeout_seconds)
+        } else {
+            std::time::Duration::from_secs(5)
+        };
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| EmbeddingError::from(error.to_string()))?;
+        let url = if base_url.ends_with("/embeddings") {
+            base_url.to_string()
+        } else {
+            format!("{base_url}/v1/embeddings")
+        };
+        // The dimension is part of the space: the same model can expose several
+        // widths (`dimensions` parameter), and those vectors must not mix.
+        let namespace = if config.dimensions > 0 {
+            format!("{}-d{}", config.model, config.dimensions)
+        } else {
+            config.model.clone()
+        };
+        Ok(Self {
+            client,
+            url,
+            api_key: config.api_key,
+            model: config.model,
+            dimensions: (config.dimensions > 0).then_some(config.dimensions),
+            namespace,
+        })
+    }
+
+    /// Endpoint the provider posts to (exposed for diagnostics/tests).
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Parse an OpenAI embeddings response; validates shape and dimension.
+    pub fn parse_response(
+        body: &Value,
+        dimensions: Option<usize>,
+    ) -> Result<Vec<f64>, EmbeddingError> {
+        let vector: Vec<f64> = body
+            .get("data")
+            .and_then(|data| data.as_array())
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("embedding"))
+            .and_then(|embedding| serde_json::from_value(embedding.clone()).ok())
+            .ok_or("embedding response had no data[0].embedding")?;
+        if vector.is_empty() {
+            return Err("embedding response was empty".into());
+        }
+        if !vector.iter().all(|value| value.is_finite()) {
+            return Err("embedding response contained non-finite values".into());
+        }
+        if let Some(expected) = dimensions {
+            if vector.len() != expected {
+                return Err(format!(
+                    "embedding dimension mismatch: expected {expected}, got {}",
+                    vector.len()
+                )
+                .into());
+            }
+        }
+        Ok(vector)
+    }
+
+    fn payload(&self, text: &str) -> Value {
+        let mut payload = serde_json::json!({
+            "model": self.model,
+            "input": text,
+        });
+        if let Some(dimensions) = self.dimensions {
+            payload["dimensions"] = serde_json::json!(dimensions);
+        }
+        payload
+    }
+}
+
+#[async_trait::async_trait]
+impl EmbeddingProvider for HttpEmbeddingProvider {
+    fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    async fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError> {
+        let mut request = self.client.post(&self.url).json(&self.payload(text));
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                EmbeddingError::from("embedding request timed out")
+            } else {
+                EmbeddingError::from(error.to_string())
+            }
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("embedding upstream returned {status}").into());
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| EmbeddingError::from(error.to_string()))?;
+        Self::parse_response(&body, self.dimensions)
+    }
 }
 
 /// One prompt embedded in a specific vector space.
@@ -387,8 +556,10 @@ pub struct CacheWrite<'a> {
 pub struct SemanticCache {
     backend: Arc<dyn StorageBackend>,
     embedder: HashingEmbedder,
-    /// Optional dense-embedding provider; absent means hashing only.
-    provider: Option<Arc<dyn EmbeddingProvider>>,
+    /// Embedding spaces tried in order; empty means hashing only.
+    providers: Vec<Arc<dyn EmbeddingProvider>>,
+    /// Optional metrics sink for provider failures (kept out of `cache.rs` core).
+    metrics: Option<Arc<crate::metrics::Metrics>>,
     prefix: String,
 }
 
@@ -397,7 +568,8 @@ impl SemanticCache {
         Self {
             backend,
             embedder: HashingEmbedder::default(),
-            provider: None,
+            providers: Vec::new(),
+            metrics: None,
             prefix: "cache".into(),
         }
     }
@@ -406,7 +578,8 @@ impl SemanticCache {
         Self {
             backend,
             embedder,
-            provider: None,
+            providers: Vec::new(),
+            metrics: None,
             prefix: "cache".into(),
         }
     }
@@ -423,39 +596,76 @@ impl SemanticCache {
         Self {
             backend,
             embedder: HashingEmbedder::default(),
-            provider: Some(provider),
+            providers: vec![provider],
+            metrics: None,
             prefix: "cache".into(),
         }
     }
 
-    /// Embed `text` in the configured space, falling back to hashing on error.
-    fn embed(&self, text: &str) -> Embedded {
-        if let Some(provider) = &self.provider {
-            match provider.embed(text) {
+    /// Attach a metrics sink so fallbacks and dimension mismatches are counted.
+    pub fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Whether an external embedding provider is configured.
+    pub fn uses_external_embedding(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
+    /// Namespace of the primary external embedding space, if any.
+    pub fn embedding_namespace(&self) -> Option<&str> {
+        self.providers.first().map(|provider| provider.namespace())
+    }
+
+    /// Embed `text`, trying providers in order and finally the hashing space.
+    ///
+    /// Every failure is logged and counted but never propagated: a cache miss
+    /// is always preferable to a failed gateway request.
+    async fn embed(&self, text: &str) -> Embedded {
+        for provider in &self.providers {
+            match provider.embed(text).await {
                 Ok(vector)
                     if !vector.is_empty() && vector.iter().all(|value| value.is_finite()) =>
                 {
+                    self.record_embedding("ok", provider.namespace());
                     return Embedded {
                         namespace: Some(provider.namespace().to_string()),
                         vector,
                     };
                 }
-                Ok(_) => tracing::warn!(
-                    event = "embedding_provider_invalid",
-                    namespace = %provider.namespace(),
-                    "embedding provider returned an unusable vector; using hashing fallback"
-                ),
-                Err(error) => tracing::warn!(
-                    event = "embedding_provider_failed",
-                    namespace = %provider.namespace(),
-                    error = %error,
-                    "embedding provider failed; using hashing fallback"
-                ),
+                Ok(vector) => {
+                    tracing::warn!(
+                        event = "embedding_provider_invalid",
+                        namespace = %provider.namespace(),
+                        len = vector.len(),
+                        "embedding provider returned an unusable vector; using hashing fallback"
+                    );
+                    self.record_embedding("invalid", provider.namespace());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "embedding_provider_failed",
+                        namespace = %provider.namespace(),
+                        error = %error,
+                        "embedding provider failed; using hashing fallback"
+                    );
+                    self.record_embedding("error", provider.namespace());
+                }
             }
+        }
+        if !self.providers.is_empty() {
+            self.record_embedding("hashing", "builtin");
         }
         Embedded {
             namespace: None,
             vector: self.embedder.embed(text),
+        }
+    }
+
+    fn record_embedding(&self, result: &str, space: &str) {
+        if let Some(metrics) = &self.metrics {
+            metrics.inc_embedding(result, space);
         }
     }
 
@@ -505,7 +715,7 @@ impl SemanticCache {
         if prompt.is_empty() {
             return None;
         }
-        let query = self.embed(&prompt);
+        let query = self.embed(&prompt).await;
 
         let candidates: Vec<String> = self
             .backend
@@ -587,7 +797,7 @@ impl SemanticCache {
         if prompt.is_empty() {
             return;
         }
-        let embedded = self.embed(&prompt);
+        let embedded = self.embed(&prompt).await;
         self.backend
             .set(
                 &self.vector_key(embedded.namespace.as_deref(), tenant_id, &digest),
@@ -958,12 +1168,13 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl EmbeddingProvider for TopicEmbedder {
         fn namespace(&self) -> &str {
             "topic-test-v1"
         }
 
-        fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError> {
+        async fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
                 return Err("provider offline".into());

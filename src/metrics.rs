@@ -215,6 +215,13 @@ impl Metrics {
                 &[],
             );
             add(
+                "gateway_embedding_requests_total",
+                "Semantic-cache embedding attempts by outcome and vector space.",
+                "counter",
+                vec!["result", "space"],
+                &[],
+            );
+            add(
                 "gateway_guardrail_blocks_total",
                 "Requests blocked by a guardrail.",
                 "counter",
@@ -434,6 +441,14 @@ impl Metrics {
 
     pub fn inc_cache_operation(&self, kind: &str, result: &str) {
         self.inc("gateway_cache_operations_total", &[kind, result], 1.0);
+    }
+
+    /// Embedding attempts for the semantic cache, by outcome and vector space.
+    ///
+    /// `result` is `ok`, `error` (upstream failure/timeout), `invalid` (bad
+    /// vector or dimension mismatch) or `hashing` (fallback served the lookup).
+    pub fn inc_embedding(&self, result: &str, space: &str) {
+        self.inc("gateway_embedding_requests_total", &[result, space], 1.0);
     }
 
     pub fn inc_fallback(&self, tenant: &str, from: &str, to: &str) {

@@ -113,9 +113,29 @@ pub async fn build_state(settings: Settings) -> Result<Arc<AppState>, String> {
         strict: settings.secrets_strict,
     }));
 
-    let cache = settings
-        .cache_enabled
-        .then(|| Arc::new(SemanticCache::new(Arc::clone(&backend))));
+    let cache = settings.cache_enabled.then(|| {
+        let cache = match crate::cache::HttpEmbeddingConfig::from_settings(&settings) {
+            Some(config) => match crate::cache::HttpEmbeddingProvider::new(config) {
+                Ok(provider) => {
+                    tracing::info!(
+                        event = "embedding_provider_http",
+                        url = %provider.url()
+                    );
+                    SemanticCache::with_provider(Arc::clone(&backend), Arc::new(provider))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "embedding_provider_invalid",
+                        error = %error,
+                        "falling back to the built-in hashing embedder"
+                    );
+                    SemanticCache::new(Arc::clone(&backend))
+                }
+            },
+            None => SemanticCache::new(Arc::clone(&backend)),
+        };
+        Arc::new(cache.with_metrics(Arc::clone(&metrics)))
+    });
     let registry = Arc::new(ProviderRegistry::new(&settings));
     let latency = Arc::new(LatencyTracker::new());
 

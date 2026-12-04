@@ -49,6 +49,12 @@ pub struct Settings {
     pub cache_default_ttl_seconds: i64,
     pub cache_semantic_enabled: bool,
     pub cache_similarity_threshold: f64,
+    /// Optional OpenAI-compatible `/v1/embeddings` endpoint for dense vectors.
+    pub embedding_base_url: Option<String>,
+    pub embedding_api_key: Option<String>,
+    pub embedding_model: String,
+    pub embedding_dimensions: usize,
+    pub embedding_timeout_seconds: f64,
 
     pub guardrails_enabled: bool,
     pub guardrails_default_profile: String,
@@ -117,6 +123,11 @@ impl Default for Settings {
             cache_default_ttl_seconds: 300,
             cache_semantic_enabled: true,
             cache_similarity_threshold: 0.92,
+            embedding_base_url: None,
+            embedding_api_key: None,
+            embedding_model: "text-embedding-3-small".into(),
+            embedding_dimensions: 0,
+            embedding_timeout_seconds: 5.0,
             guardrails_enabled: true,
             guardrails_default_profile: "balanced".into(),
             default_max_concurrent_requests: 64,
@@ -254,6 +265,15 @@ impl Settings {
         n!(
             cache_similarity_threshold,
             "CACHE_SIMILARITY_THRESHOLD",
+            f64
+        );
+        o!(embedding_base_url, "CACHE_EMBEDDING_BASE_URL");
+        o!(embedding_api_key, "CACHE_EMBEDDING_API_KEY");
+        s!(embedding_model, "CACHE_EMBEDDING_MODEL");
+        n!(embedding_dimensions, "CACHE_EMBEDDING_DIMENSIONS", usize);
+        n!(
+            embedding_timeout_seconds,
+            "CACHE_EMBEDDING_TIMEOUT_SECONDS",
             f64
         );
         b!(guardrails_enabled, "GUARDRAILS_ENABLED");
