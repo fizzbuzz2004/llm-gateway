@@ -390,6 +390,57 @@ async fn circuit_breaker_opens_after_failures() {
 }
 
 #[tokio::test]
+async fn stream_falls_back_to_secondary_provider() {
+    let app = TestApp::start().await;
+    app.upstream.fail_provider("openai");
+
+    let payload = chat_with(json!({ "stream": true }));
+    let lines = collect_sse(&app, &payload, ACME).await;
+
+    // The stream still opens (HTTP 200) and is served by the fallback.
+    let frames = data_payloads(&lines);
+    let opening = frames.first().expect("opening frame");
+    assert_eq!(opening["provider"], "anthropic");
+    // Deltas may be split arbitrarily ("Hel" + "lo"), so join them.
+    let text: String = frames
+        .iter()
+        .filter_map(|frame| frame["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert!(
+        text.contains("Hello"),
+        "fallback stream produced no useful content: {text:?}"
+    );
+    assert!(lines.iter().any(|line| line.trim() == "data: [DONE]"));
+
+    let usage = app
+        .client
+        .get_with("/v1/usage", auth_headers(ACME))
+        .await
+        .json();
+    assert_eq!(usage["tokens"], 18);
+}
+
+#[tokio::test]
+async fn stream_returns_502_when_every_provider_fails() {
+    let app = TestApp::start().await;
+    app.upstream.fail_with(500);
+
+    let response = post_chat(&app, &chat_with(json!({ "stream": true })), ACME).await;
+    assert_eq!(response.status(), 502);
+    let body = response.json();
+    assert_eq!(body["error"]["code"], "upstream_error");
+    assert_eq!(
+        body["error"]["details"]["attempts"]
+            .as_array()
+            .expect("attempts detail")
+            .len(),
+        3,
+        "expected one attempt per candidate: {body}"
+    );
+    assert!(!response.text().contains("boom"));
+}
+
+#[tokio::test]
 async fn fallback_to_secondary_provider() {
     let app = TestApp::start().await;
     app.upstream.fail_provider("openai");

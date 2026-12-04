@@ -1,21 +1,47 @@
 //! Prometheus metrics with bounded labels, hand-written for exact name parity.
+//!
+//! Label values that a client can influence are *canonicalised* before they
+//! reach a series, because Prometheus stores one time series per distinct label
+//! set: a caller sending `{"model": "<random uuid>"}` on every request would
+//! otherwise create unbounded series and eventually OOM the scraper. Model
+//! names collapse onto the price table (or `other`); every other label comes
+//! from operator config or a fixed enum. As a defence in depth, a metric also
+//! stops creating new series past [`MAX_SERIES_PER_METRIC`] and folds the
+//! overflow into a single `overflow` series so totals stay accurate.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+
+use crate::usage::canonical_model_name;
 
 pub const LATENCY_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0,
 ];
 pub const TTFT_BUCKETS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
+/// Hard ceiling on distinct series per metric.
+///
+/// With canonicalised model labels this should never be reached: it exists so a
+/// future call site cannot accidentally reopen the cardinality hole.
+pub const MAX_SERIES_PER_METRIC: usize = 1_000;
+/// Label value used once a metric is at its series ceiling.
+pub const OVERFLOW_LABEL: &str = "overflow";
+/// Label value for a model the price table does not recognise.
+pub const OTHER_MODEL_LABEL: &str = "other";
+/// Longest label value kept verbatim; anything longer is truncated.
+const MAX_LABEL_LEN: usize = 64;
+
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Metric {
     help: String,
     kind: &'static str,
     label_names: Vec<&'static str>,
     series: BTreeMap<Vec<String>, Series>,
     buckets: &'static [f64],
+    /// Samples recorded after the series ceiling was reached.
+    overflowed: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,6 +51,50 @@ struct Series {
     bucket_counts: Vec<f64>,
     sum: f64,
     count: f64,
+}
+
+/// Map an arbitrary model string onto a bounded label value.
+///
+/// Dated snapshots collapse to their table entry (`gpt-4o-2024-08-06` →
+/// `gpt-4o`) and anything unknown becomes `other`, so the label set is bounded
+/// by the price table rather than by client input.
+pub fn model_label(model: &str) -> Cow<'_, str> {
+    match canonical_model_name(model) {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Borrowed(OTHER_MODEL_LABEL),
+    }
+}
+
+/// Clamp a label value so a stray long string cannot bloat the exposition.
+fn clamp_label(value: &str) -> Cow<'_, str> {
+    if value.len() <= MAX_LABEL_LEN && !value.chars().any(|c| c.is_control()) {
+        return Cow::Borrowed(value);
+    }
+    let clamped: String = value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_LABEL_LEN)
+        .collect();
+    Cow::Owned(clamped)
+}
+
+/// Label set for the series that absorbs everything past the ceiling.
+///
+/// The first label (always the tenant) is preserved so per-tenant visibility
+/// survives with no extra cardinality; the rest collapse to `overflow`.
+fn fold_to_overflow(label_names: &[&str], labels: &[&str]) -> Vec<String> {
+    let tenant = clamp_label(labels.first().copied().unwrap_or(OVERFLOW_LABEL)).into_owned();
+    label_names
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            if index == 0 {
+                tenant.clone()
+            } else {
+                OVERFLOW_LABEL.to_string()
+            }
+        })
+        .collect()
 }
 
 /// One completed request, as consumed by [`Metrics::record_request`].
@@ -56,7 +126,7 @@ impl Metrics {
     pub fn build() -> Self {
         let metrics = Metrics::default();
         {
-            let mut inner = metrics.inner.lock().unwrap();
+            let mut inner = metrics.inner.lock().unwrap_or_else(|e| e.into_inner());
             let mut add = |name: &'static str,
                            help: &str,
                            kind: &'static str,
@@ -70,6 +140,7 @@ impl Metrics {
                         label_names: labels,
                         series: BTreeMap::new(),
                         buckets,
+                        overflowed: 0,
                     },
                 );
             };
@@ -210,12 +281,35 @@ impl Metrics {
         metrics
     }
 
+    /// Resolve label values for `name`, enforcing the series ceiling.
+    ///
+    /// Returns `None` only when the metric is unknown. Past the ceiling the
+    /// label values that a client can influence are folded into a single
+    /// `overflow` series, so totals stay additive instead of silently dropping
+    /// samples. Gauges are exempt: their keys come from operator config.
+    fn label_key(&self, metric: &mut Metric, labels: &[&str]) -> Option<Vec<String>> {
+        let normalized: Vec<String> = labels
+            .iter()
+            .map(|label| clamp_label(label).into_owned())
+            .collect();
+        if metric.series.contains_key(&normalized) || metric.kind == "gauge" {
+            return Some(normalized);
+        }
+        if metric.series.len() >= MAX_SERIES_PER_METRIC {
+            metric.overflowed = metric.overflowed.saturating_add(1);
+            return Some(fold_to_overflow(&metric.label_names, labels));
+        }
+        Some(normalized)
+    }
+
     fn with_series<F: FnOnce(&mut Series)>(&self, name: &str, labels: &[&str], f: F) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(metric) = inner.get_mut(name) else {
             return;
         };
-        let key: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        let Some(key) = self.label_key(metric, labels) else {
+            return;
+        };
         let buckets_len = metric.buckets.len();
         let entry = metric.series.entry(key).or_insert_with(|| Series {
             bucket_counts: vec![0.0; buckets_len],
@@ -233,7 +327,7 @@ impl Metrics {
     }
 
     fn observe(&self, name: &str, labels: &[&str], value: f64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(metric) = inner.get_mut(name) else {
             return;
         };
@@ -241,7 +335,9 @@ impl Metrics {
             return;
         }
         let buckets = metric.buckets;
-        let key: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        let Some(key) = self.label_key(metric, labels) else {
+            return;
+        };
         let entry = metric.series.entry(key).or_insert_with(|| Series {
             bucket_counts: vec![0.0; buckets.len()],
             ..Default::default()
@@ -259,6 +355,7 @@ impl Metrics {
     }
 
     pub fn record_request(&self, sample: &RequestMetrics<'_>) {
+        let model = model_label(sample.model);
         let stream = if sample.streaming { "true" } else { "false" };
         let provider = if sample.provider.is_empty() {
             "none"
@@ -269,7 +366,7 @@ impl Metrics {
             "gateway_requests_total",
             &[
                 sample.tenant,
-                sample.model,
+                &model,
                 provider,
                 stream,
                 &sample.status.to_string(),
@@ -278,7 +375,7 @@ impl Metrics {
         );
         self.observe(
             "gateway_request_duration_seconds",
-            &[sample.tenant, sample.model, stream, sample.cache],
+            &[sample.tenant, &model, stream, sample.cache],
             sample.latency_s,
         );
         if let Some(code) = sample.error_code {
@@ -287,21 +384,21 @@ impl Metrics {
         if sample.prompt_tokens > 0 {
             self.inc(
                 "gateway_tokens_total",
-                &[sample.tenant, sample.model, provider, "prompt"],
+                &[sample.tenant, &model, provider, "prompt"],
                 sample.prompt_tokens as f64,
             );
         }
         if sample.completion_tokens > 0 {
             self.inc(
                 "gateway_tokens_total",
-                &[sample.tenant, sample.model, provider, "completion"],
+                &[sample.tenant, &model, provider, "completion"],
                 sample.completion_tokens as f64,
             );
         }
         if sample.cost_usd != 0.0 {
             self.inc(
                 "gateway_cost_usd_total",
-                &[sample.tenant, sample.model, provider],
+                &[sample.tenant, &model, provider],
                 sample.cost_usd,
             );
         }
@@ -384,9 +481,10 @@ impl Metrics {
     }
 
     pub fn observe_upstream(&self, provider: &str, model: &str, seconds: f64) {
+        let model = model_label(model);
         self.observe(
             "gateway_upstream_duration_seconds",
-            &[provider, model],
+            &[provider, &model],
             seconds,
         );
     }
@@ -401,11 +499,18 @@ impl Metrics {
 
     /// Render the Prometheus text exposition payload.
     pub fn render(&self) -> (String, &'static str) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = String::new();
         for (name, metric) in inner.iter() {
             out.push_str(&format!("# HELP {name} {}\n", metric.help));
             out.push_str(&format!("# TYPE {name} {}\n", metric.kind));
+            if metric.overflowed > 0 {
+                // Visible rather than silent: the series ceiling was hit.
+                out.push_str(&format!(
+                    "# NOTE {name} folded {} samples into the overflow series\n",
+                    metric.overflowed
+                ));
+            }
             for (labels, series) in &metric.series {
                 let pairs: Vec<String> = metric
                     .label_names
@@ -543,6 +648,99 @@ mod tests {
         assert!(body.contains("le=\"0.1\"} 1"));
         assert!(body.contains("le=\"0.25\"} 2"));
         assert!(body.contains("gateway_request_duration_seconds_count{") && body.contains("} 2"));
+    }
+
+    fn sample(model: &str) -> RequestMetrics<'_> {
+        RequestMetrics {
+            tenant: "acme",
+            model,
+            provider: "openai",
+            streaming: false,
+            status: 200,
+            latency_s: 0.01,
+            cache: "miss",
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cost_usd: 0.0,
+            error_code: None,
+        }
+    }
+
+    #[test]
+    fn unknown_and_dated_models_collapse_to_bounded_labels() {
+        assert_eq!(model_label("gpt-4o-2024-08-06"), "gpt-4o");
+        assert_eq!(
+            model_label("claude-3-5-sonnet-20241022"),
+            "claude-3-5-sonnet"
+        );
+        assert_eq!(model_label("totally-made-up-model"), OTHER_MODEL_LABEL);
+        assert_eq!(model_label(""), OTHER_MODEL_LABEL);
+
+        let metrics = Metrics::build();
+        metrics.record_request(&sample("gpt-4o-2024-08-06"));
+        metrics.record_request(&sample("unknown-model-xyz"));
+        let body = metrics.render().0;
+        assert!(body.contains("model=\"gpt-4o\""));
+        assert!(body.contains("model=\"other\""));
+        assert!(!body.contains("2024-08-06"));
+        assert!(!body.contains("unknown-model-xyz"));
+    }
+
+    #[test]
+    fn client_supplied_model_names_cannot_explode_cardinality() {
+        let metrics = Metrics::build();
+        // A caller rotating model names must not create one series per request.
+        for index in 0..5_000 {
+            metrics.record_request(&sample(&format!("attacker-model-{index}")));
+        }
+        let body = metrics.render().0;
+        let request_series = body
+            .lines()
+            .filter(|line| line.starts_with("gateway_requests_total{"))
+            .count();
+        assert!(
+            request_series <= MAX_SERIES_PER_METRIC,
+            "unbounded series count: {request_series}"
+        );
+        // Everything landed on the single `other` series, so the total is exact.
+        assert!(body.contains(
+            "gateway_requests_total{tenant=\"acme\",model=\"other\",provider=\"openai\",stream=\"false\",status=\"200\"} 5000"
+        ));
+        assert!(!body.contains("attacker-model-"));
+    }
+
+    #[test]
+    fn series_ceiling_folds_overflow_and_keeps_totals() {
+        let metrics = Metrics::build();
+        // Fill with distinct labels via the internal path, bypassing model
+        // canonicalisation to exercise the ceiling itself.
+        for index in 0..(MAX_SERIES_PER_METRIC + 25) {
+            metrics.inc(
+                "gateway_errors_total",
+                &["acme", &format!("code-{index}")],
+                1.0,
+            );
+        }
+        let body = metrics.render().0;
+        let series = body
+            .lines()
+            .filter(|line| line.starts_with("gateway_errors_total{"))
+            .count();
+        assert_eq!(series, MAX_SERIES_PER_METRIC + 1, "overflow series missing");
+        assert!(body.contains("# NOTE gateway_errors_total folded 25 samples"));
+        assert!(body.contains("gateway_errors_total{tenant=\"acme\",code=\"overflow\"} 25"));
+    }
+
+    #[test]
+    fn long_and_control_character_labels_are_clamped() {
+        let metrics = Metrics::build();
+        let long = "x".repeat(MAX_LABEL_LEN + 50);
+        metrics.inc("gateway_errors_total", &["acme", &long], 1.0);
+        metrics.inc("gateway_errors_total", &["acme", "bad\nlabel\u{0}"], 1.0);
+        let body = metrics.render().0;
+        assert!(!body.contains(&long));
+        assert!(!body.contains("bad\nlabel"));
+        assert!(body.contains(&format!("code=\"{}\"", "x".repeat(MAX_LABEL_LEN))));
     }
 
     #[test]

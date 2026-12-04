@@ -55,21 +55,28 @@ pub fn rate_for(model: &str) -> Option<&'static ModelRate> {
     rates().get(model)
 }
 
-/// Look up a rate, tolerating dated suffixes (`gpt-4o-2024-08-06`).
-pub fn resolve_rate(model: &str) -> ModelRate {
+/// Canonical table entry for a model, tolerating dated suffixes.
+///
+/// Exact names win; otherwise the longest matching prefix is used, so
+/// `gpt-4o-2024-08-06` maps to `gpt-4o` and `gpt-4.1-mini` maps to
+/// `gpt-4.1-mini` rather than `gpt-4.1`. Returns `None` for models that are not
+/// in the price table at all.
+pub fn canonical_model_name(model: &str) -> Option<&'static str> {
     let table = rates();
-    if let Some(rate) = table.get(model) {
-        return *rate;
+    if let Some((name, _)) = table.get_key_value(model) {
+        return Some(name);
     }
     let mut names: Vec<&'static str> = table.keys().copied().collect();
     // Longest matching prefix wins, so gpt-4.1-mini beats gpt-4.1.
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-    for name in names {
-        if model.starts_with(name) {
-            return table[name];
-        }
-    }
-    DEFAULT_RATE
+    names.into_iter().find(|name| model.starts_with(name))
+}
+
+/// Look up a rate, tolerating dated suffixes (`gpt-4o-2024-08-06`).
+pub fn resolve_rate(model: &str) -> ModelRate {
+    canonical_model_name(model)
+        .and_then(|name| rates().get(name).copied())
+        .unwrap_or(DEFAULT_RATE)
 }
 
 pub fn infer_provider(model: &str) -> String {

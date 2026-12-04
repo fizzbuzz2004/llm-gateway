@@ -64,9 +64,17 @@ pub struct ProxyContext {
 
 /// The upstream connection a stream pump consumes.
 struct SelectedUpstream {
-    response: Option<reqwest::Response>,
-    failure: Option<GatewayError>,
-    disconnected: bool,
+    response: reqwest::Response,
+    /// Provider that accepted the stream; may differ from the first candidate.
+    adapter_provider: String,
+}
+
+/// What to do after one failed upstream attempt.
+enum AttemptDecision {
+    /// Try again (same candidate if retries remain, then fall through).
+    Retry(GatewayError),
+    /// The request itself was rejected; another provider would reject it too.
+    Fatal(GatewayError),
 }
 
 /// Route/provider labelling plus the opening frame for one stream.
@@ -138,6 +146,9 @@ pub struct GatewayService {
     concurrency: Option<Arc<ConcurrencyGuard>>,
     latency: Arc<LatencyTracker>,
     default_engine: PiiEngine,
+    /// One pooled client for every upstream call: connection reuse, keep-alive
+    /// and TLS session caching instead of a new pool per request.
+    client: reqwest::Client,
 }
 
 impl GatewayService {
@@ -165,6 +176,19 @@ impl GatewayService {
             build_engine("placeholder", None, None, &settings.pii_salt)
                 .expect("built-in PII policy must compile")
         });
+        // Built once and shared: per-request timeouts are applied on the
+        // RequestBuilder so the pool survives across calls. No global timeout
+        // is set, otherwise it would cap streaming bodies too.
+        let connect_timeout =
+            std::time::Duration::from_secs_f64(settings.connect_timeout_seconds.max(0.1));
+        let client = match reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => reqwest::Client::new(),
+        };
         Self {
             settings,
             registry,
@@ -178,6 +202,7 @@ impl GatewayService {
             concurrency,
             latency,
             default_engine,
+            client,
         }
     }
 
@@ -681,68 +706,15 @@ impl GatewayService {
                         }
                         return Ok((response, route.clone()));
                     }
-                    Err(AttemptError::Timeout) => {
-                        self.breakers
-                            .with(&context.tenant.id, &route.provider, |b| b.record_failure());
-                        attempts.push(format!("{}:timeout", route.provider));
-                        last_error = Some(
-                            GatewayError::new(
-                                504,
-                                code::UPSTREAM_TIMEOUT,
-                                format!("Upstream provider '{}' timed out.", route.provider),
-                            )
-                            .with_details({
-                                let mut details = Map::new();
-                                details.insert("provider".into(), json!(route.provider));
-                                details
-                            }),
-                        );
-                    }
-                    Err(AttemptError::Provider(error)) => {
-                        if matches!(error.status, Some(status) if (400..500).contains(&status) && status != 429)
+                    Err(error) => {
+                        match self.classify_attempt(context, &route.provider, error, &mut attempts)
                         {
-                            self.breakers
-                                .with(&context.tenant.id, &route.provider, |b| b.record_ignored());
-                            let mut details = Map::new();
-                            details.insert("provider".into(), json!(route.provider));
-                            details.insert("upstream_status".into(), json!(error.status));
-                            return Err(GatewayError::new(
-                                502,
-                                code::UPSTREAM_ERROR,
-                                format!("Upstream '{}' rejected the request.", route.provider),
-                            )
-                            .with_details(details));
+                            AttemptDecision::Retry(failure) => last_error = Some(failure),
+                            AttemptDecision::Fatal(failure) => return Err(failure),
                         }
-                        self.breakers
-                            .with(&context.tenant.id, &route.provider, |b| b.record_failure());
-                        attempts.push(format!(
-                            "{}:{}",
-                            route.provider,
-                            error
-                                .status
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "transport".into())
-                        ));
-                        last_error = Some(
-                            GatewayError::new(
-                                502,
-                                code::UPSTREAM_ERROR,
-                                format!("Upstream provider '{}' failed.", route.provider),
-                            )
-                            .with_details({
-                                let mut details = Map::new();
-                                details.insert("provider".into(), json!(route.provider));
-                                details
-                            }),
-                        );
+                        self.breaker_state_metric(context, &route.provider);
+                        self.backoff(attempt).await;
                     }
-                }
-                let state = self.breakers.state(&context.tenant.id, &route.provider);
-                self.metrics
-                    .set_breaker_state(&context.tenant.id, &route.provider, state.as_str());
-                if attempt < self.settings.max_retries {
-                    let backoff = self.settings.retry_backoff_seconds * 2f64.powi(attempt as i32);
-                    tokio::time::sleep(std::time::Duration::from_secs_f64(backoff.max(0.0))).await;
                 }
             }
             tracing::warn!(
@@ -765,6 +737,28 @@ impl GatewayService {
         ))
     }
 
+    /// Upstream timeout for one non-streaming call.
+    ///
+    /// `GATEWAY_REQUEST_TIMEOUT_SECONDS` wins when set; otherwise the adapter's
+    /// own default applies.
+    fn request_timeout(&self, adapter: &dyn ProviderAdapter) -> std::time::Duration {
+        if self.settings.request_timeout_seconds > 0.0 {
+            std::time::Duration::from_secs_f64(self.settings.request_timeout_seconds)
+        } else {
+            adapter.timeout()
+        }
+    }
+
+    /// Timeout for opening a stream: much longer than a single completion, as
+    /// upstreams may buffer the first token behind prompt processing.
+    fn stream_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(if self.settings.request_timeout_seconds > 0.0 {
+            self.settings.request_timeout_seconds * 10.0
+        } else {
+            600.0
+        })
+    }
+
     async fn attempt(
         &self,
         adapter: &dyn ProviderAdapter,
@@ -774,17 +768,9 @@ impl GatewayService {
         let endpoint = adapter.endpoint(request);
         let body = adapter.build_payload(request);
         let headers = adapter.headers(credential, request);
-        let timeout = if self.settings.request_timeout_seconds > 0.0 {
-            std::time::Duration::from_secs_f64(self.settings.request_timeout_seconds)
-        } else {
-            adapter.timeout()
-        };
+        let timeout = self.request_timeout(adapter);
 
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map_err(|e| AttemptError::Provider(ProviderError::transport(&e.to_string())))?;
-        let mut builder = client.post(&endpoint).json(&body);
+        let mut builder = self.client.post(&endpoint).json(&body).timeout(timeout);
         for (name, value) in headers {
             builder = builder.header(name, value);
         }
@@ -817,14 +803,111 @@ impl GatewayService {
             .map_err(AttemptError::Provider)
     }
 
+    /// Classify one failed attempt, updating the breaker and attempt log.
+    ///
+    /// Shared by `complete()` and `stream()` so both apply identical rules:
+    /// timeouts and transport/5xx failures count against the breaker and are
+    /// retried; a non-429 4xx is the caller's fault, so it is fatal instead of
+    /// burning every fallback provider on a request that cannot succeed.
+    fn classify_attempt(
+        &self,
+        context: &ProxyContext,
+        provider: &str,
+        error: AttemptError,
+        attempts: &mut Vec<String>,
+    ) -> AttemptDecision {
+        match error {
+            AttemptError::Timeout => {
+                self.breakers
+                    .with(&context.tenant.id, provider, |b| b.record_failure());
+                attempts.push(format!("{provider}:timeout"));
+                AttemptDecision::Retry(
+                    GatewayError::new(
+                        504,
+                        code::UPSTREAM_TIMEOUT,
+                        format!("Upstream provider '{provider}' timed out."),
+                    )
+                    .with_details({
+                        let mut details = Map::new();
+                        details.insert("provider".into(), json!(provider));
+                        details
+                    }),
+                )
+            }
+            AttemptError::Provider(error) => {
+                if matches!(error.status, Some(status) if (400..500).contains(&status) && status != 429)
+                {
+                    self.breakers
+                        .with(&context.tenant.id, provider, |b| b.record_ignored());
+                    let mut details = Map::new();
+                    details.insert("provider".into(), json!(provider));
+                    details.insert("upstream_status".into(), json!(error.status));
+                    return AttemptDecision::Fatal(
+                        GatewayError::new(
+                            502,
+                            code::UPSTREAM_ERROR,
+                            format!("Upstream '{provider}' rejected the request."),
+                        )
+                        .with_details(details),
+                    );
+                }
+                self.breakers
+                    .with(&context.tenant.id, provider, |b| b.record_failure());
+                attempts.push(format!(
+                    "{provider}:{}",
+                    error
+                        .status
+                        .map(|status| status.to_string())
+                        .unwrap_or_else(|| "transport".into())
+                ));
+                AttemptDecision::Retry(
+                    GatewayError::new(
+                        502,
+                        code::UPSTREAM_ERROR,
+                        format!("Upstream provider '{provider}' failed."),
+                    )
+                    .with_details({
+                        let mut details = Map::new();
+                        details.insert("provider".into(), json!(provider));
+                        details
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Publish the current breaker state for one provider.
+    fn breaker_state_metric(&self, context: &ProxyContext, provider: &str) {
+        let state = self.breakers.state(&context.tenant.id, provider);
+        self.metrics
+            .set_breaker_state(&context.tenant.id, provider, state.as_str());
+    }
+
+    /// Exponential backoff between attempts, honouring the configured base.
+    async fn backoff(&self, attempt: u32) {
+        if attempt >= self.settings.max_retries {
+            return;
+        }
+        let seconds = self.settings.retry_backoff_seconds * 2f64.powi(attempt as i32);
+        if seconds > 0.0 {
+            tokio::time::sleep(std::time::Duration::from_secs_f64(seconds)).await;
+        }
+    }
+
     /// Proxy an SSE stream as normalised gateway frames, emitted incrementally.
     ///
-    /// Runs governance, picks a provider and opens the upstream connection
-    /// synchronously so configuration and auth failures still surface as normal
-    /// HTTP errors. From the first byte onwards frames are yielded as they
-    /// arrive; settlement, metrics and audit happen inside the returned stream
-    /// when it ends, so a client sees true time-to-first-token instead of a
-    /// response that only flushes at `[DONE]`.
+    /// Governance, candidate selection and opening the upstream connection all
+    /// happen before the response is returned, so configuration and auth
+    /// failures surface as normal HTTP errors. Candidate ordering, breaker
+    /// admission, retries and fallback follow the same rules as
+    /// [`Self::complete`]: a provider that fails to open is recorded and the
+    /// next candidate is tried, and only when every candidate fails is the
+    /// error returned (with `attempts` in `details`).
+    ///
+    /// From the first byte onwards frames are yielded as they arrive;
+    /// settlement, metrics and audit happen inside the returned stream when it
+    /// ends, so a client sees true time-to-first-token instead of a response
+    /// that only flushes at `[DONE]`.
     pub async fn stream(
         self: &Arc<Self>,
         mut context: ProxyContext,
@@ -834,132 +917,234 @@ impl GatewayService {
         self.reserve_budget(&mut context).await?;
         context.streaming = true;
 
-        let mut selected: Option<(crate::providers::ProviderRoute, String)> = None;
-        for candidate in &routes {
-            let credential = self.credential(&context.tenant, &candidate.provider).await;
-            let allowed = self
-                .breakers
-                .with(&context.tenant.id, &candidate.provider, |b| {
-                    b.allow_request()
-                });
-            if let (Some(credential), true) = (credential, allowed) {
-                selected = Some((candidate.clone(), credential));
-                break;
+        let opened = match self.open_stream_with_fallback(&mut context, &routes).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.ledger.release(context.reservation.as_ref()).await;
+                self.observe(&context, error.status_code, Some(&error.code));
+                self.audit(&context, route, error.status_code, &error.code);
+                return Err(error);
             }
-        }
-        let Some((selected, credential)) = selected else {
-            self.ledger.release(context.reservation.as_ref()).await;
-            return Err(GatewayError::new(
-                503,
-                code::CIRCUIT_OPEN,
-                "All upstream providers are temporarily unavailable.",
-            ));
         };
 
-        context.provider = selected.provider.clone();
-        context.model = selected.model.clone();
+        let SelectedUpstream {
+            response,
+            adapter_provider,
+        } = opened;
+        let provider = adapter_provider.clone();
 
-        let Some(adapter) = self.registry.adapter(&selected.provider) else {
-            self.ledger.release(context.reservation.as_ref()).await;
-            return Err(GatewayError::new(
-                503,
-                code::CIRCUIT_OPEN,
-                "All upstream providers are temporarily unavailable.",
-            ));
-        };
-
-        let mut payload = context.request.payload.clone();
-        payload.insert("model".into(), json!(selected.model));
-        let mut request = CanonicalRequest::new(selected.model.clone(), payload);
-        request.stream = true;
-        request.temperature = context.request.temperature;
-        request.max_tokens = context.request.max_tokens;
-
-        // The opening frame goes out before the upstream is even contacted.
+        // The opening frame goes out before any upstream bytes arrive, so the
+        // client gets headers and a role delta as soon as governance passes.
         let opening = semantic_frame(
             json!({
                 "id": format!("chatcmpl-{}", chrono::Utc::now().timestamp_millis()),
                 "object": "chat.completion.chunk",
                 "model": context.model,
-                "provider": selected.provider,
+                "provider": provider,
                 "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}],
             }),
             "delta",
         );
 
-        let endpoint = adapter.endpoint(&request);
-        let body = adapter.build_payload(&request);
-        let mut headers: HashMap<String, String> = adapter.headers(&credential, &request);
-        headers.insert("Accept".into(), "text/event-stream".into());
-
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs_f64(
-                if self.settings.request_timeout_seconds > 0.0 {
-                    self.settings.request_timeout_seconds * 10.0
-                } else {
-                    600.0
-                },
-            ))
-            .build()
-            .map_err(|e| {
-                GatewayError::internal().with_details({
-                    let mut details = Map::new();
-                    details.insert("error".into(), json!(e.to_string()));
-                    details
-                })
-            })?;
-        let mut builder = client.post(&endpoint).json(&body);
-        for (name, value) in &headers {
-            builder = builder.header(name, value);
-        }
-
-        // Connect (and check the status) before returning, so a dead upstream is
-        // still reported with a real HTTP status rather than a mid-stream error.
-        let (response, early_failure, disconnected) = match builder.send().await {
-            Err(error) => {
-                let timed_out = error.is_timeout();
-                let failure = if timed_out {
-                    GatewayError::new(
-                        504,
-                        code::UPSTREAM_TIMEOUT,
-                        format!("Upstream provider '{}' timed out.", selected.provider),
-                    )
-                } else {
-                    crate::error::upstream_error(&selected.provider, None)
-                };
-                (None, Some(failure), error.is_connect())
-            }
-            Ok(response) if !response.status().is_success() => {
-                let status = response.status().as_u16();
-                (
-                    None,
-                    Some(crate::error::upstream_error(
-                        &selected.provider,
-                        Some(status),
-                    )),
-                    false,
-                )
-            }
-            Ok(response) => (Some(response), None, false),
-        };
-
         self.metrics.inc_active_stream(&context.tenant.id, 1.0);
-        // The role frame is emitted before the upstream is contacted; every
-        // later frame is produced as bytes arrive.
         Ok(Box::pin(Self::pump(
             Arc::clone(self),
             context,
             SelectedUpstream {
                 response,
-                failure: early_failure,
-                disconnected,
+                adapter_provider,
             },
             PumpTarget {
                 route: route.to_string(),
-                provider: selected.provider.clone(),
+                provider,
                 opening,
             },
         )))
+    }
+
+    /// Open an upstream stream, walking candidates until one accepts.
+    ///
+    /// Mirrors `call_with_fallback`: breaker state is consulted per candidate,
+    /// retries are per candidate, a 4xx (other than 429) is fatal because
+    /// another provider would reject the same request, and the returned error
+    /// carries every attempt in `details.attempts`.
+    async fn open_stream_with_fallback(
+        &self,
+        context: &mut ProxyContext,
+        routes: &[crate::providers::ProviderRoute],
+    ) -> Result<SelectedUpstream, GatewayError> {
+        let mut attempts: Vec<String> = Vec::new();
+        let mut last_error: Option<GatewayError> = None;
+        let first_provider = routes
+            .first()
+            .map(|route| route.provider.clone())
+            .unwrap_or_default();
+
+        for candidate in routes {
+            let state = self.breakers.state(&context.tenant.id, &candidate.provider);
+            self.metrics
+                .set_breaker_state(&context.tenant.id, &candidate.provider, state.as_str());
+            let allowed = self
+                .breakers
+                .with(&context.tenant.id, &candidate.provider, |b| {
+                    b.allow_request()
+                });
+            if !allowed {
+                attempts.push(format!("{}:circuit_open", candidate.provider));
+                last_error = Some(
+                    GatewayError::new(
+                        503,
+                        code::CIRCUIT_OPEN,
+                        "Provider temporarily unavailable (circuit open).",
+                    )
+                    .with_retry(
+                        self.breakers
+                            .with(&context.tenant.id, &candidate.provider, |b| b.retry_after()),
+                    )
+                    .with_details({
+                        let mut details = Map::new();
+                        details.insert("provider".into(), json!(candidate.provider));
+                        details
+                    }),
+                );
+                continue;
+            }
+
+            let Some(adapter) = self.registry.adapter(&candidate.provider) else {
+                // The half-open probe slot was not consumed by a real call.
+                self.breakers
+                    .with(&context.tenant.id, &candidate.provider, |b| {
+                        b.record_ignored()
+                    });
+                continue;
+            };
+            let Some(credential) = self.credential(&context.tenant, &candidate.provider).await
+            else {
+                self.breakers
+                    .with(&context.tenant.id, &candidate.provider, |b| {
+                        b.record_ignored()
+                    });
+                attempts.push(format!("{}:no_credential", candidate.provider));
+                last_error = Some(GatewayError::new(
+                    403,
+                    code::FORBIDDEN,
+                    format!(
+                        "No credential available for provider '{}'.",
+                        candidate.provider
+                    ),
+                ));
+                continue;
+            };
+
+            let mut payload = context.request.payload.clone();
+            payload.insert("model".into(), json!(candidate.model));
+            let mut request = CanonicalRequest::new(candidate.model.clone(), payload);
+            request.stream = true;
+            request.temperature = context.request.temperature;
+            request.max_tokens = context.request.max_tokens;
+
+            for attempt in 0..=self.settings.max_retries {
+                let started = Instant::now();
+                match self.open_stream(adapter, &request, &credential).await {
+                    Ok(response) => {
+                        self.metrics.observe_upstream(
+                            &candidate.provider,
+                            &candidate.model,
+                            started.elapsed().as_secs_f64(),
+                        );
+                        self.breakers
+                            .with(&context.tenant.id, &candidate.provider, |b| {
+                                b.record_success()
+                            });
+                        context.provider = candidate.provider.clone();
+                        context.model = candidate.model.clone();
+                        if candidate.provider != first_provider {
+                            self.metrics.inc_fallback(
+                                &context.tenant.id,
+                                &first_provider,
+                                &candidate.provider,
+                            );
+                        }
+                        return Ok(SelectedUpstream {
+                            response,
+                            adapter_provider: candidate.provider.clone(),
+                        });
+                    }
+                    Err(error) => {
+                        match self.classify_attempt(
+                            context,
+                            &candidate.provider,
+                            error,
+                            &mut attempts,
+                        ) {
+                            AttemptDecision::Retry(failure) => last_error = Some(failure),
+                            AttemptDecision::Fatal(failure) => return Err(failure),
+                        }
+                        self.breaker_state_metric(context, &candidate.provider);
+                        self.backoff(attempt).await;
+                    }
+                }
+            }
+            tracing::warn!(
+                event = "provider_stream_attempts_failed",
+                provider = %candidate.provider,
+                attempts = ?attempts
+            );
+        }
+
+        let mut error = last_error.unwrap_or_else(|| {
+            GatewayError::new(
+                503,
+                code::UPSTREAM_UNAVAILABLE,
+                "No upstream provider is currently available.",
+            )
+        });
+        if !error.details.contains_key("attempts") {
+            error.details.insert("attempts".into(), json!(attempts));
+        }
+        Err(error)
+    }
+
+    /// Open one streaming request and check the status, without reading it.
+    async fn open_stream(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        request: &CanonicalRequest,
+        credential: &str,
+    ) -> Result<reqwest::Response, AttemptError> {
+        let endpoint = adapter.endpoint(request);
+        let body = adapter.build_payload(request);
+        let mut headers: HashMap<String, String> = adapter.headers(credential, request);
+        headers.insert("Accept".into(), "text/event-stream".into());
+
+        let mut builder = self
+            .client
+            .post(&endpoint)
+            .json(&body)
+            .timeout(self.stream_timeout());
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+
+        let response = builder.send().await.map_err(|error| {
+            if error.is_timeout() {
+                AttemptError::Timeout
+            } else {
+                AttemptError::Provider(ProviderError::transport(
+                    error
+                        .status()
+                        .map(|s| s.to_string())
+                        .as_deref()
+                        .unwrap_or("request"),
+                ))
+            }
+        })?;
+        if !response.status().is_success() {
+            return Err(AttemptError::Provider(ProviderError::status(
+                response.status().as_u16(),
+            )));
+        }
+        Ok(response)
     }
 
     /// Drive one upstream SSE response, yielding normalised frames as they land.
@@ -976,14 +1161,17 @@ impl GatewayService {
     ) -> impl futures_util::Stream<Item = String> + Send + 'static {
         let SelectedUpstream {
             response,
-            mut failure,
-            mut disconnected,
+            adapter_provider,
         } = upstream;
         let PumpTarget {
             route,
             provider,
             opening,
         } = target;
+        let mut response = response;
+        let mut failure: Option<GatewayError> = None;
+        let mut disconnected = false;
+        debug_assert_eq!(adapter_provider, provider);
         async_stream::stream! {
             yield opening;
 
@@ -999,7 +1187,7 @@ impl GatewayService {
             let mut outcome = StreamOutcome::new(context.model.clone());
             let mut parser = SseParser::new();
 
-            if let Some(mut response) = response {
+            {
                 let mut buffer: Vec<u8> = Vec::new();
                 loop {
                     match response.chunk().await {

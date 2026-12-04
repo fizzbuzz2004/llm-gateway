@@ -4,8 +4,12 @@
 //! * **Semantic** — only when `temperature` is absent or `<= 0.2`, because at
 //!   higher temperature the same prompt is *expected* to differ.
 //!
-//! Embeddings are deterministic hashed unigram/bigram vectors (256 dims), so no
-//! extra provider dependency or latency is introduced.
+//! Embeddings default to deterministic hashed unigram/bigram vectors (256 dims),
+//! so no extra provider dependency or latency is introduced. Deployments that
+//! already have a dense embedding model can plug one in through
+//! [`EmbeddingProvider`] for better paraphrase matching; stored vectors are
+//! namespaced per provider so the two spaces never mix, and any provider error
+//! falls back to the built-in hashing embedder for that request.
 use crate::storage::StorageBackend;
 use blake2::digest::consts::U8;
 use blake2::{Blake2b, Digest};
@@ -40,6 +44,38 @@ fn stopwords() -> &'static HashSet<&'static str> {
         .into_iter()
         .collect()
     })
+}
+
+/// Error returned by an external embedding provider.
+pub type EmbeddingError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Optional dense-embedding hook for the semantic cache.
+///
+/// The built-in [`HashingEmbedder`] is deliberately lexical: it is fast, local
+/// and dependency-free, but it cannot match a paraphrase that shares no words
+/// with the cached prompt. Supplying a provider replaces the *vector* used for
+/// semantic lookups while leaving exact-match caching, thresholds, candidate
+/// limits and TTLs untouched.
+///
+/// Implementations are called inline (cache hits are latency-sensitive), so
+/// they should embed locally or use a fast, already-warm client. Returning an
+/// error simply falls back to the built-in embedder; it never fails a request.
+pub trait EmbeddingProvider: Send + Sync {
+    /// Stable identifier for the embedding space (for example a model name).
+    ///
+    /// It namespaces stored vectors, so two providers — or a provider and the
+    /// built-in hashing space — can share a backend without cross-matching.
+    fn namespace(&self) -> &str;
+
+    /// Embed one prompt. The vector should be non-empty and finite.
+    fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError>;
+}
+
+/// One prompt embedded in a specific vector space.
+struct Embedded {
+    /// `None` for the built-in hashing space, which keeps its historical keys.
+    namespace: Option<String>,
+    vector: Vec<f64>,
 }
 
 /// Deterministic feature-hashing embedder over word unigrams and bigrams.
@@ -351,6 +387,8 @@ pub struct CacheWrite<'a> {
 pub struct SemanticCache {
     backend: Arc<dyn StorageBackend>,
     embedder: HashingEmbedder,
+    /// Optional dense-embedding provider; absent means hashing only.
+    provider: Option<Arc<dyn EmbeddingProvider>>,
     prefix: String,
 }
 
@@ -359,6 +397,7 @@ impl SemanticCache {
         Self {
             backend,
             embedder: HashingEmbedder::default(),
+            provider: None,
             prefix: "cache".into(),
         }
     }
@@ -367,7 +406,56 @@ impl SemanticCache {
         Self {
             backend,
             embedder,
+            provider: None,
             prefix: "cache".into(),
+        }
+    }
+
+    /// Use an external embedding provider for the semantic tier.
+    ///
+    /// Exact-match caching is unchanged. Vectors are stored under the
+    /// provider's namespace, and a provider failure degrades to the built-in
+    /// hashing embedder instead of surfacing an error to the caller.
+    pub fn with_provider(
+        backend: Arc<dyn StorageBackend>,
+        provider: Arc<dyn EmbeddingProvider>,
+    ) -> Self {
+        Self {
+            backend,
+            embedder: HashingEmbedder::default(),
+            provider: Some(provider),
+            prefix: "cache".into(),
+        }
+    }
+
+    /// Embed `text` in the configured space, falling back to hashing on error.
+    fn embed(&self, text: &str) -> Embedded {
+        if let Some(provider) = &self.provider {
+            match provider.embed(text) {
+                Ok(vector)
+                    if !vector.is_empty() && vector.iter().all(|value| value.is_finite()) =>
+                {
+                    return Embedded {
+                        namespace: Some(provider.namespace().to_string()),
+                        vector,
+                    };
+                }
+                Ok(_) => tracing::warn!(
+                    event = "embedding_provider_invalid",
+                    namespace = %provider.namespace(),
+                    "embedding provider returned an unusable vector; using hashing fallback"
+                ),
+                Err(error) => tracing::warn!(
+                    event = "embedding_provider_failed",
+                    namespace = %provider.namespace(),
+                    error = %error,
+                    "embedding provider failed; using hashing fallback"
+                ),
+            }
+        }
+        Embedded {
+            namespace: None,
+            vector: self.embedder.embed(text),
         }
     }
 
@@ -379,8 +467,15 @@ impl SemanticCache {
         format!("{}:index:{tenant_id}", self.prefix)
     }
 
-    fn vector_key(&self, tenant_id: &str, digest: &str) -> String {
-        format!("{}:vec:{tenant_id}:{digest}", self.prefix)
+    /// Vector key, namespaced by embedding space.
+    ///
+    /// The built-in hashing space keeps the original `vec:` layout so existing
+    /// cache contents stay readable; external providers insert their namespace.
+    fn vector_key(&self, namespace: Option<&str>, tenant_id: &str, digest: &str) -> String {
+        match namespace {
+            Some(namespace) => format!("{}:vec:{}:{tenant_id}:{digest}", self.prefix, namespace),
+            None => format!("{}:vec:{tenant_id}:{digest}", self.prefix),
+        }
     }
 
     /// Look up an exact match, then fall back to semantic similarity.
@@ -410,7 +505,7 @@ impl SemanticCache {
         if prompt.is_empty() {
             return None;
         }
-        let query = self.embedder.embed(&prompt);
+        let query = self.embed(&prompt);
 
         let candidates: Vec<String> = self
             .backend
@@ -423,7 +518,7 @@ impl SemanticCache {
         for candidate in candidates.iter().take(settings.max_candidates) {
             let Some(raw_vector) = self
                 .backend
-                .get(&self.vector_key(tenant_id, candidate))
+                .get(&self.vector_key(query.namespace.as_deref(), tenant_id, candidate))
                 .await
             else {
                 continue;
@@ -431,7 +526,7 @@ impl SemanticCache {
             let Ok(vector) = serde_json::from_str::<Vec<f64>>(&raw_vector) else {
                 continue;
             };
-            let score = cosine_similarity(&query, &vector);
+            let score = cosine_similarity(&query.vector, &vector);
             if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
                 best = Some((score, candidate.clone()));
             }
@@ -492,11 +587,11 @@ impl SemanticCache {
         if prompt.is_empty() {
             return;
         }
-        let vector = self.embedder.embed(&prompt);
+        let embedded = self.embed(&prompt);
         self.backend
             .set(
-                &self.vector_key(tenant_id, &digest),
-                &serde_json::to_string(&vector).unwrap_or_else(|_| "[]".into()),
+                &self.vector_key(embedded.namespace.as_deref(), tenant_id, &digest),
+                &serde_json::to_string(&embedded.vector).unwrap_or_else(|_| "[]".into()),
                 Some(settings.ttl_seconds),
             )
             .await;
@@ -840,6 +935,133 @@ mod tests {
             .await;
         assert_eq!(cache.invalidate("acme").await, 2);
         assert_eq!(cache.invalidate("acme").await, 0);
+    }
+
+    /// Dense provider whose similarity is driven by a shared topic tag rather
+    /// than shared words — something the lexical hashing embedder cannot do.
+    struct TopicEmbedder {
+        /// Number of calls, to prove the hook is actually used.
+        calls: std::sync::atomic::AtomicUsize,
+        fail: bool,
+    }
+
+    impl TopicEmbedder {
+        fn new(fail: bool) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail,
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl EmbeddingProvider for TopicEmbedder {
+        fn namespace(&self) -> &str {
+            "topic-test-v1"
+        }
+
+        fn embed(&self, text: &str) -> Result<Vec<f64>, EmbeddingError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err("provider offline".into());
+            }
+            let lowered = text.to_lowercase();
+            // Synonym-equivalence without lexical overlap.
+            let topic = if lowered.contains("revenue") || lowered.contains("earnings") {
+                1.0
+            } else {
+                0.0
+            };
+            Ok(vec![topic, 1.0 - topic])
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_vectors_are_namespaced_and_default_is_unchanged() {
+        let backend = Arc::new(MemoryBackend::new());
+        let provider: Arc<dyn EmbeddingProvider> = Arc::new(TopicEmbedder::new(false));
+        let cache =
+            SemanticCache::with_provider(Arc::clone(&backend) as Arc<dyn StorageBackend>, provider);
+        let settings = CacheSettings::default();
+        let payload = chat("quarterly revenue totals");
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &payload,
+                model: "gpt-4o",
+                response: json!({"choices": []}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+
+        let digest = canonical_request_hash(&payload, "gpt-4o");
+        assert!(
+            backend
+                .get(&format!("cache:vec:topic-test-v1:acme:{digest}"))
+                .await
+                .is_some(),
+            "provider vector was not stored under its namespace"
+        );
+        assert!(
+            backend
+                .get(&format!("cache:vec:acme:{digest}"))
+                .await
+                .is_none(),
+            "provider vector leaked into the hashing namespace"
+        );
+
+        // Default construction still uses the historical key layout, so an
+        // unconfigured cache behaves exactly as before.
+        let unconfigured = SemanticCache::new(Arc::new(MemoryBackend::new()));
+        assert_eq!(
+            unconfigured.vector_key(None, "acme", "abc"),
+            "cache:vec:acme:abc"
+        );
+        assert_eq!(
+            unconfigured.vector_key(Some("dense-v1"), "acme", "abc"),
+            "cache:vec:dense-v1:acme:abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_failure_falls_back_to_hashing() {
+        let provider = Arc::new(TopicEmbedder::new(true));
+        let cache = SemanticCache::with_provider(
+            Arc::new(MemoryBackend::new()),
+            Arc::clone(&provider) as Arc<dyn EmbeddingProvider>,
+        );
+        let settings = CacheSettings::default();
+
+        cache
+            .store(CacheWrite {
+                tenant_id: "acme",
+                payload: &chat("summarise Q3 revenue figures please"),
+                model: "gpt-4o",
+                response: json!({"choices": [{"message": {"content": "summary"}}]}),
+                provider: "openai",
+                usage: Map::new(),
+                cost_usd: 0.0,
+                settings: &settings,
+            })
+            .await;
+
+        // The hashing fallback still powers a lexical near-duplicate hit.
+        let hit = cache
+            .get(
+                "acme",
+                &chat("summarise Q3 revenue figures"),
+                "gpt-4o",
+                &settings,
+            )
+            .await;
+        assert!(hit.is_some(), "hashing fallback did not serve the request");
+        assert!(provider.calls() >= 2);
     }
 
     #[test]

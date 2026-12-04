@@ -138,12 +138,21 @@ impl CircuitBreaker {
 }
 
 /// Holds one breaker per `(tenant, provider)` pair.
+///
+/// The map is bounded by [`MAX_BREAKERS`]: tenants and providers come from the
+/// operator's catalogue, but a malformed key must not be able to grow the map
+/// without limit. Locking is confined to the `with` critical section, which
+/// only runs in-memory state transitions — never I/O — so it cannot be held
+/// across an `.await`.
 pub struct BreakerRegistry {
     threshold: u32,
     recovery: f64,
     half_open: u32,
     breakers: Mutex<BTreeMap<(String, String), CircuitBreaker>>,
 }
+
+/// Ceiling on tracked `(tenant, provider)` breakers.
+pub const MAX_BREAKERS: usize = 4_096;
 
 impl BreakerRegistry {
     pub fn new(failure_threshold: u32, recovery_seconds: f64, half_open_max_calls: u32) -> Self {
@@ -155,6 +164,11 @@ impl BreakerRegistry {
         }
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), CircuitBreaker>> {
+        // A panic in a closure must not wedge every later request.
+        self.breakers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Run `f` against the `(tenant, provider)` breaker under one lock.
     pub fn with<R>(
         &self,
@@ -162,7 +176,16 @@ impl BreakerRegistry {
         provider: &str,
         f: impl FnOnce(&mut CircuitBreaker) -> R,
     ) -> R {
-        let mut breakers = self.breakers.lock().unwrap();
+        let mut breakers = self.lock();
+        if !breakers.contains_key(&(tenant_id.to_string(), provider.to_string()))
+            && breakers.len() >= MAX_BREAKERS
+        {
+            // Shed the oldest state rather than grow without bound. Ordering is
+            // by key, so this is deterministic and keeps the map bounded.
+            if let Some(oldest) = breakers.keys().next().cloned() {
+                breakers.remove(&oldest);
+            }
+        }
         let breaker = breakers
             .entry((tenant_id.to_string(), provider.to_string()))
             .or_insert_with(|| CircuitBreaker::new(self.threshold, self.recovery, self.half_open));
@@ -173,8 +196,17 @@ impl BreakerRegistry {
         self.with(tenant_id, provider, |breaker| breaker.state())
     }
 
+    /// Number of tracked breakers (bounded by [`MAX_BREAKERS`]).
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     pub fn snapshot(&self) -> serde_json::Value {
-        let breakers = self.breakers.lock().unwrap();
+        let breakers = self.lock();
         let mut map = serde_json::Map::new();
         for ((tenant, provider), breaker) in breakers.iter() {
             map.insert(format!("{tenant}:{provider}"), breaker.snapshot());
@@ -260,5 +292,41 @@ mod tests {
         let snapshot = registry.snapshot();
         assert_eq!(snapshot["acme:openai"]["state"], "open");
         assert_eq!(snapshot["globex:openai"]["state"], "closed");
+    }
+
+    #[test]
+    fn registry_stays_bounded_under_key_flood() {
+        let registry = BreakerRegistry::new(3, 30.0, 1);
+        assert!(registry.is_empty());
+        // Simulate a flood of distinct tenant/provider keys, e.g. from a
+        // malformed catalogue or spoofed tenant id.
+        for index in 0..(MAX_BREAKERS + 500) {
+            registry.with(&format!("tenant-{index}"), "openai", |b| b.record_failure());
+        }
+        assert_eq!(registry.len(), MAX_BREAKERS);
+        assert!(!registry.is_empty());
+
+        // New keys are still admitted: shedding removes an old entry rather
+        // than refusing to track the one in use.
+        registry.with("fresh", "openai", |b| b.record_success());
+        assert_eq!(registry.len(), MAX_BREAKERS);
+        assert_eq!(registry.state("fresh", "openai"), BreakerState::Closed);
+    }
+
+    #[test]
+    fn registry_survives_a_poisoned_lock() {
+        let registry = std::sync::Arc::new(BreakerRegistry::new(1, 30.0, 1));
+        registry.with("acme", "openai", |b| b.record_failure());
+
+        let poisoning = std::sync::Arc::clone(&registry);
+        let _ = std::thread::spawn(move || {
+            poisoning.with("acme", "openai", |_| panic!("simulated state corruption"));
+        })
+        .join();
+
+        // Poison recovery keeps the state usable instead of failing every call.
+        assert_eq!(registry.state("acme", "openai"), BreakerState::Open);
+        registry.with("acme", "openai", |b| b.record_success());
+        assert_eq!(registry.state("acme", "openai"), BreakerState::Closed);
     }
 }
